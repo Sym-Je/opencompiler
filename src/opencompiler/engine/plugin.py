@@ -1,0 +1,197 @@
+"""Zero-patch SGLang plugin for OpenCompiler persistent engine hot-reloading.
+
+Hooks SGLang's HookRegistry (no upstream source edits):
+- DefaultModelLoader._get_all_weights (optional Fast-Tier layer subset)
+- ModelRunner.forward (pure-GPU CUDA event phase timing + graph replay counters)
+- Scheduler.handle_rpc_request (`opencompiler_rpc` method for transactional hot-reload)
+"""
+
+from __future__ import annotations
+
+import functools
+import json
+import os
+import time
+import traceback
+from pathlib import Path
+from typing import Any
+
+from .layer_subset import register_sglang_layer_subset_hook
+from .shadow_graph import direct_swap_candidate, recapture_decode_graphs
+from .slot import CandidateSlot
+from .gpu_timing import PhaseTimingCollector
+
+RPC_METHOD = "opencompiler_rpc"
+
+
+def _ensure_slot(scheduler: Any) -> CandidateSlot:
+    slot = getattr(scheduler, "_opencompiler_slot", None)
+    if slot is not None:
+        return slot
+    tp_worker = getattr(scheduler, "tp_worker", None)
+    runner = getattr(tp_worker, "model_runner", None) if tp_worker is not None else getattr(scheduler, "model_runner", None)
+    if runner is None:
+        raise RuntimeError("Could not locate SGLang ModelRunner on Scheduler")
+    rank = int(getattr(runner, "tp_rank", 0))
+    slot = CandidateSlot(runner, rank=rank)
+    scheduler._opencompiler_slot = slot
+    runner._opencompiler_slot = slot
+    if not hasattr(runner, "_opencompiler_timing"):
+        runner._opencompiler_timing = PhaseTimingCollector()
+    return slot
+
+
+def execute_rpc(scheduler: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    """Execute one transactional control command inside each rank's scheduler."""
+    action = payload.get("action")
+    t0 = time.monotonic()
+    try:
+        slot = _ensure_slot(scheduler)
+        if action == "status":
+            timing = getattr(slot.runner, "_opencompiler_timing", None)
+            return {
+                "ok": True,
+                "action": action,
+                "slot": slot.snapshot(),
+                "timing": timing.summary() if timing is not None else None,
+                "elapsed_s": round(time.monotonic() - t0, 4),
+            }
+
+        if action == "reset_timing":
+            timing = getattr(slot.runner, "_opencompiler_timing", None)
+            if timing is not None:
+                timing.reset()
+            return {"ok": True, "action": action, "elapsed_s": round(time.monotonic() - t0, 4)}
+
+        if action == "direct_swap":
+            bundle_dir = Path(payload["bundle_dir"])
+            expected_digest = payload.get("manifest_digest")
+            bs_ladder = payload.get("bs_ladder")
+            preserve_kv = bool(payload.get("preserve_kv_cache", True))
+            res = direct_swap_candidate(
+                slot,
+                bundle_dir,
+                expected_digest=expected_digest,
+                bs_ladder=bs_ladder,
+                preserve_kv_cache=preserve_kv,
+            )
+            res["action"] = action
+            return res
+
+        if action == "restore_baseline":
+            bs_ladder = payload.get("bs_ladder")
+            if slot.handle is not None:
+                slot.bind_baseline()
+                slot.discard_prepared()
+            graph_stats = recapture_decode_graphs(slot.runner, bs_ladder=bs_ladder)
+            slot.graph_epoch += 1
+            mem = slot.contract.verify()
+            return {
+                "ok": True,
+                "action": action,
+                "candidate_id": "baseline",
+                "graph_stats": graph_stats,
+                "memory_contract": mem,
+                "elapsed_s": round(time.monotonic() - t0, 4),
+            }
+
+        if action == "update_schedule_params":
+            params = payload.get("params") or {}
+            updated = {}
+            allowed = {"chunked_prefill_size", "max_running_requests"}
+            for k, v in params.items():
+                if k not in allowed:
+                    raise ValueError(f"Unsupported live schedule param: {k}")
+                if hasattr(scheduler, k):
+                    setattr(scheduler, k, int(v))
+                    updated[k] = int(v)
+                elif hasattr(getattr(scheduler, "server_args", None), k):
+                    setattr(scheduler.server_args, k, int(v))
+                    updated[k] = int(v)
+            return {
+                "ok": True,
+                "action": action,
+                "updated": updated,
+                "elapsed_s": round(time.monotonic() - t0, 4),
+            }
+
+        raise ValueError(f"Unknown opencompiler RPC action: {action!r}")
+    except Exception as exc:
+        return {
+            "ok": False,
+            "action": action,
+            "error": f"{type(exc).__name__}: {exc}",
+            "traceback": traceback.format_exc(),
+            "elapsed_s": round(time.monotonic() - t0, 4),
+        }
+
+
+def _forward_hook(original: Any, runner: Any, *args: Any, **kwargs: Any) -> Any:
+    slot = getattr(runner, "_opencompiler_slot", None)
+    timing = getattr(runner, "_opencompiler_timing", None)
+
+    import torch
+
+    capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+    if timing is None or capturing or not torch.cuda.is_available():
+        result = original(runner, *args, **kwargs)
+    else:
+        start_ev = torch.cuda.Event(enable_timing=True)
+        end_ev = torch.cuda.Event(enable_timing=True)
+        start_ev.record()
+        result = original(runner, *args, **kwargs)
+        end_ev.record()
+        # Synchronize event lazily on next measurement snapshot or lightweight query
+        pending = getattr(runner, "_opencompiler_pending_events", None)
+        if pending is None:
+            pending = []
+            runner._opencompiler_pending_events = pending
+        batch = args[0] if args else kwargs.get("forward_batch")
+        mode_name = getattr(getattr(batch, "forward_mode", None), "name", "unknown")
+        bs = int(getattr(batch, "batch_size", 0) or 0)
+        ids = getattr(batch, "input_ids", None)
+        toks = int(ids.numel()) if ids is not None and hasattr(ids, "numel") else 0
+        pending.append((mode_name, bs, toks, start_ev, end_ev))
+        # Drain completed events without stalling GPU pipeline
+        while pending and pending[0][4].query():
+            m, b, t, s_ev, e_ev = pending.pop(0)
+            timing.record(m, b, t, float(s_ev.elapsed_time(e_ev)) / 1000.0)
+
+    if slot is not None:
+        slot.forward_count += 1
+        can_graph = bool(getattr(result, "can_run_graph", False))
+        slot.graph_replay_count += int(can_graph)
+        batch = args[0] if args else kwargs.get("forward_batch")
+        mode = getattr(getattr(batch, "forward_mode", None), "name", "unknown").lower()
+        row = slot.forward_modes.setdefault(mode, {"calls": 0, "graph": 0, "eager": 0})
+        row["calls"] += 1
+        row["graph"] += int(can_graph)
+        row["eager"] += int(not can_graph)
+    return result
+
+
+def _rpc_hook(original: Any, scheduler: Any, request: Any) -> Any:
+    if getattr(request, "method", None) != RPC_METHOD:
+        return original(scheduler, request)
+    from sglang.srt.managers.io_struct import RpcReqOutput
+
+    payload = json.loads(request.parameters["payload"])
+    result = execute_rpc(scheduler, payload)
+    return RpcReqOutput(success=bool(result.get("ok")), message=json.dumps(result))
+
+
+def register() -> None:
+    """Entry point invoked automatically by SGLang when SGLANG_PLUGINS includes opencompiler."""
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+    register_sglang_layer_subset_hook(HookRegistry, HookType)
+    HookRegistry.register(
+        "sglang.srt.managers.scheduler.Scheduler.handle_rpc_request",
+        _rpc_hook,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.srt.model_executor.model_runner.ModelRunner.forward",
+        _forward_hook,
+        HookType.AROUND,
+    )

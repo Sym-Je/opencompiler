@@ -1,0 +1,121 @@
+"""Parallel Antigravity + Gemini Neon continual compilation campaign orchestrator."""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+from ..engine.artifacts import atomic_json
+from .agy_session import AgyWorkerSession, DEFAULT_MODEL
+from .prompt import build_worker_prompt
+
+
+def run_campaign(
+    *,
+    run_dir: Path,
+    runtime_dir: Path,
+    config_path: Path,
+    num_workers: int = 4,
+    budget_minutes: int = 120,
+    model: str = DEFAULT_MODEL,
+    round_timeout_s: float = 600.0,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    run_dir = run_dir.resolve()
+    runtime_dir = runtime_dir.resolve()
+    cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    started = time.time()
+    deadline = started + budget_minutes * 60.0
+    summary: dict[str, Any] = {
+        "started_at": started,
+        "deadline_at": deadline,
+        "budget_minutes": budget_minutes,
+        "num_workers": num_workers,
+        "model": model,
+        "workers": {},
+    }
+
+    if dry_run:
+        summary["dry_run"] = True
+        atomic_json(run_dir / "campaign_summary.json", summary)
+        return summary
+
+    sglang_src = cfg.get("sglang_source_root", "/sgl-workspace/sglang/python/sglang")
+    add_dirs = (Path(sglang_src),) if Path(sglang_src).is_dir() else ()
+
+    def _worker_loop(idx: int) -> dict[str, Any]:
+        wid = f"neon-w{idx}"
+        w_dir = run_dir / "workers" / wid
+        session = AgyWorkerSession(
+            w_dir / "session",
+            w_dir / "workspace",
+            worker_id=wid,
+            model=model,
+            add_dirs=add_dirs,
+        )
+        rounds = []
+        try:
+            prompt = build_worker_prompt(
+                worker_id=wid,
+                model_name=cfg.get("target", "Qwen4-35B-A3B"),
+                hardware_desc=cfg.get("hardware", "4xB300 (2 Fast + 2 Slow)"),
+                sglang_source_root=sglang_src,
+                budget_minutes=budget_minutes,
+            )
+            while time.time() < deadline - 30.0:
+                remaining = max(60.0, min(round_timeout_s, deadline - time.time()))
+                turn_prompt = (
+                    prompt
+                    if not rounds
+                    else "Continue optimizing: check experiment_result and board_read, iterate on the next highest-leverage improvement or ensemble peer wins."
+                )
+                res = session.run_round(turn_prompt, timeout_s=remaining)
+                rounds.append(res)
+                if not res["ok"] and len(rounds) >= 3 and all(not r["ok"] for r in rounds[-3:]):
+                    break
+        finally:
+            session.close()
+        return {"worker_id": wid, "rounds_run": len(rounds), "last_round": rounds[-1] if rounds else None}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) as pool:
+        futs = [pool.submit(_worker_loop, i) for i in range(1, num_workers + 1)]
+        for fut in concurrent.futures.as_completed(futs):
+            res = fut.result()
+            summary["workers"][res["worker_id"]] = res
+
+    summary["ended_at"] = time.time()
+    atomic_json(run_dir / "campaign_summary.json", summary)
+    return summary
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Run OpenCompiler parallel Antigravity Gemini Neon campaign")
+    p.add_argument("--config", type=Path, required=True)
+    p.add_argument("--run-dir", type=Path, required=True)
+    p.add_argument("--runtime-dir", type=Path, required=True)
+    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--budget-minutes", type=int, default=120)
+    p.add_argument("--model", default=DEFAULT_MODEL)
+    p.add_argument("--dry-run", action="store_true")
+    a = p.parse_args()
+    out = run_campaign(
+        run_dir=a.run_dir,
+        runtime_dir=a.runtime_dir,
+        config_path=a.config,
+        num_workers=a.workers,
+        budget_minutes=a.budget_minutes,
+        model=a.model,
+        dry_run=a.dry_run,
+    )
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

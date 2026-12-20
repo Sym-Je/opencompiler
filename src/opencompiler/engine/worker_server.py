@@ -1,0 +1,360 @@
+"""Persistent Tier Worker Server (runs inside 2xB300 Fast or 2xB300 Slow job).
+
+Serves both a lightweight HTTP control server AND polls the durable GPFS FIFO
+queue so the 0-GPU CPU dev machine can drive B300 evaluation seamlessly with
+zero kubectl/Service dependencies.
+
+Supported job actions:
+- `evaluate_candidate`: paired `baseline_before -> candidate -> baseline_after`
+  with prefix-cache reuse, pure-GPU phase timing, and numerical/KV verification.
+- `profile_cupti`: unscored CUPTI Top-20 CUDA kernel breakdown on real inputs.
+- `noop_calibration`: verifies <2% CV and <2% drift on untouched baseline.
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.server
+import json
+import os
+import socket
+import socketserver
+import statistics
+import threading
+import time
+import traceback
+from pathlib import Path
+from typing import Any, Callable
+
+from .artifacts import atomic_json, checked_id
+from .gpu_timing import compute_paired_aba_ratio
+from .queue_transport import FileQueueTransport, TierRegistry
+from .verifier import verify_kv_preservation, verify_logits_panel
+
+
+class EngineBackendAdapter:
+    """Abstract interface over real SGLang Engine or deterministic CPU mock backend."""
+
+    def info(self) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def direct_swap(self, bundle_dir: Path, manifest_digest: str | None = None) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def restore_baseline(self) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def reset_timing(self) -> None:
+        raise NotImplementedError
+
+    def timing_snapshot(self) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def run_workload_sample(self, prompts: list[str], *, max_new_tokens: int = 32, collect_logits: bool = False) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def profile_cupti(self, prompts: list[str], *, max_new_tokens: int = 16) -> dict[str, Any]:
+        raise NotImplementedError
+
+
+class MockEngineBackend(EngineBackendAdapter):
+    """Deterministic CPU mock backend for unit & end-to-end harness testing without GPUs."""
+
+    def __init__(self, tier: str = "fast", base_ms: float = 20.0) -> None:
+        self.tier = tier
+        self.base_ms = base_ms
+        self.active_candidate = "baseline"
+        self.active_speedup = 1.0
+        self.active_corrupt = False
+
+    def info(self) -> dict[str, Any]:
+        return {"backend": "mock", "tier": self.tier, "active_candidate": self.active_candidate}
+
+    def direct_swap(self, bundle_dir: Path, manifest_digest: str | None = None) -> dict[str, Any]:
+        src = (bundle_dir / "forward.py").read_text(encoding="utf-8")
+        self.active_candidate = bundle_dir.name
+        # Allow test bundles to declare simulated speedup/corruption via comment markers
+        self.active_speedup = 1.0
+        self.active_corrupt = "# MOCK_CORRUPT_OUTPUT" in src
+        for line in src.splitlines():
+            if line.startswith("# MOCK_SPEEDUP="):
+                self.active_speedup = float(line.split("=", 1)[1].strip())
+        return {"ok": True, "candidate_id": self.active_candidate, "elapsed_s": 0.01}
+
+    def restore_baseline(self) -> dict[str, Any]:
+        self.active_candidate = "baseline"
+        self.active_speedup = 1.0
+        self.active_corrupt = False
+        return {"ok": True, "candidate_id": "baseline", "elapsed_s": 0.01}
+
+    def reset_timing(self) -> None:
+        return None
+
+    def timing_snapshot(self) -> dict[str, Any]:
+        return {"kind": "mock_gpu_timing", "active_candidate": self.active_candidate}
+
+    def run_workload_sample(self, prompts: list[str], *, max_new_tokens: int = 32, collect_logits: bool = False) -> dict[str, Any]:
+        step_ms = self.base_ms / max(0.1, self.active_speedup)
+        logits = []
+        if collect_logits:
+            for idx, _ in enumerate(prompts):
+                base = [1.0 + 0.1 * idx, 0.5, -0.2, 0.3, 0.1]
+                if self.active_corrupt:
+                    base = [x + (2.0 if j == 0 else -1.5) for j, x in enumerate(base)]
+                logits.append(base)
+        return {
+            "median_step_ms": step_ms,
+            "tokens_per_s": 1000.0 / step_ms * max(1, len(prompts)),
+            "logits": logits,
+        }
+
+    def profile_cupti(self, prompts: list[str], *, max_new_tokens: int = 16) -> dict[str, Any]:
+        return {
+            "kind": "cupti_top_kernels_v1",
+            "scored": False,
+            "kernels": [
+                {"name": "fused_moe_kernel_sm103", "pct": 44.2, "total_ms": 8.84, "calls": 40},
+                {"name": "flashinfer_mla_decode_kernel", "pct": 24.5, "total_ms": 4.90, "calls": 40},
+                {"name": "nccl_allreduce_nvls", "pct": 14.1, "total_ms": 2.82, "calls": 80},
+                {"name": "rmsnorm_residual_quant_kernel", "pct": 9.8, "total_ms": 1.96, "calls": 80},
+                {"name": "other_elementwise", "pct": 7.4, "total_ms": 1.48, "calls": 120},
+            ],
+        }
+
+
+class PersistentTierWorker:
+    """Serial GPU owner for one tier (fast or slow) serving HTTP + GPFS FIFO queue."""
+
+    def __init__(
+        self,
+        runtime_dir: Path,
+        tier: str,
+        backend: EngineBackendAdapter,
+        prompts: list[str],
+        *,
+        repetitions: int = 3,
+        max_new_tokens: int = 32,
+        http_port: int = 0,
+    ) -> None:
+        self.runtime_dir = runtime_dir.resolve()
+        self.tier = checked_id(tier)
+        self.backend = backend
+        self.prompts = list(prompts)
+        self.repetitions = repetitions
+        self.max_new_tokens = max_new_tokens
+        self.http_port = http_port
+
+        self.registry = TierRegistry(self.runtime_dir)
+        self.queue = FileQueueTransport(self.runtime_dir / "queues" / self.tier)
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._job_durations: list[float] = []
+        self._httpd: socketserver.TCPServer | None = None
+
+    def _measure_arm(self, *, collect_logits: bool = False) -> tuple[list[float], list[list[float]]]:
+        samples_ms: list[float] = []
+        logits: list[list[float]] = []
+        self.backend.reset_timing()
+        # Prefix-cache warmup pass (keeps prompts resident across measurements, TKCC §4.2)
+        warm = self.backend.run_workload_sample(self.prompts, max_new_tokens=4, collect_logits=collect_logits)
+        if collect_logits:
+            logits = warm.get("logits", [])
+        for _ in range(self.repetitions):
+            res = self.backend.run_workload_sample(
+                self.prompts, max_new_tokens=self.max_new_tokens, collect_logits=False
+            )
+            samples_ms.append(float(res["median_step_ms"]))
+        return samples_ms, logits
+
+    def execute_job(self, payload: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        action = payload.get("action", "evaluate_candidate")
+        t0 = time.monotonic()
+        with self._lock:
+            try:
+                if action == "profile_cupti":
+                    bundle_dir = payload.get("bundle_dir")
+                    if bundle_dir:
+                        self.backend.direct_swap(Path(bundle_dir), payload.get("manifest_digest"))
+                    try:
+                        profile = self.backend.profile_cupti(self.prompts, max_new_tokens=16)
+                    finally:
+                        if bundle_dir:
+                            self.backend.restore_baseline()
+                    return True, {
+                        "action": action,
+                        "tier": self.tier,
+                        "scored": False,
+                        "profile": profile,
+                        "elapsed_s": round(time.monotonic() - t0, 4),
+                    }
+
+                if action == "noop_calibration":
+                    b0, ref_cold = self._measure_arm(collect_logits=True)
+                    cand, cand_cold = self._measure_arm(collect_logits=True)
+                    b1, _ = self._measure_arm(collect_logits=False)
+                    aba = compute_paired_aba_ratio(b0, cand, b1)
+                    num = verify_logits_panel(ref_cold, cand_cold) if ref_cold and cand_cold else {"passed": True}
+                    ok = bool(aba["valid"] and num["passed"] and abs(aba["speedup"] - 1.0) <= 0.02)
+                    return ok, {
+                        "action": action,
+                        "tier": self.tier,
+                        "paired_aba": aba,
+                        "numerical": num,
+                        "elapsed_s": round(time.monotonic() - t0, 4),
+                    }
+
+                if action == "evaluate_candidate":
+                    bundle_dir = Path(payload["bundle_dir"])
+                    manifest_digest = payload.get("manifest_digest")
+                    # 1. Baseline before (collects cold + reused-prefix reference logits)
+                    b0, ref_cold = self._measure_arm(collect_logits=True)
+                    ref_cached = self.backend.run_workload_sample(
+                        self.prompts, max_new_tokens=4, collect_logits=True
+                    ).get("logits", [])
+
+                    # 2. Hot-reload candidate
+                    swap_info = self.backend.direct_swap(bundle_dir, manifest_digest)
+                    try:
+                        cand_ms, cand_cold = self._measure_arm(collect_logits=True)
+                        cand_cached = self.backend.run_workload_sample(
+                            self.prompts, max_new_tokens=4, collect_logits=True
+                        ).get("logits", [])
+                    finally:
+                        restore_info = self.backend.restore_baseline()
+
+                    # 3. Baseline after (drift guard)
+                    b1, _ = self._measure_arm(collect_logits=False)
+
+                    aba = compute_paired_aba_ratio(b0, cand_ms, b1)
+                    kv_gate = (
+                        verify_kv_preservation(ref_cold, cand_cold, ref_cached, cand_cached)
+                        if (ref_cold and cand_cold and ref_cached and cand_cached)
+                        else {"passed": True}
+                    )
+                    passed = bool(aba["valid"] and kv_gate["passed"])
+                    return passed, {
+                        "action": action,
+                        "tier": self.tier,
+                        "candidate_id": payload.get("candidate_id", bundle_dir.name),
+                        "manifest_digest": manifest_digest,
+                        "swap": swap_info,
+                        "restore": restore_info,
+                        "paired_aba": aba,
+                        "kv_verification": kv_gate,
+                        "speedup": aba["speedup"] if passed else None,
+                        "valid": passed,
+                        "elapsed_s": round(time.monotonic() - t0, 4),
+                    }
+
+                raise ValueError(f"Unsupported job action: {action!r}")
+            except Exception as exc:
+                try:
+                    self.backend.restore_baseline()
+                except Exception:
+                    pass
+                return False, {
+                    "action": action,
+                    "tier": self.tier,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "traceback": traceback.format_exc(),
+                    "elapsed_s": round(time.monotonic() - t0, 4),
+                }
+
+    def process_one_queued_job(self) -> dict[str, Any] | None:
+        claimed = self.queue.claim_next()
+        if claimed is None:
+            return None
+        running_path, data = claimed
+        t0 = time.monotonic()
+        ok, res = self.execute_job(data["payload"])
+        dt = time.monotonic() - t0
+        self._job_durations.append(dt)
+        if len(self._job_durations) > 64:
+            self._job_durations = self._job_durations[-64:]
+        receipt = self.queue.complete(running_path, res, ok=ok)
+        self._publish_heartbeat()
+        return receipt
+
+    def _publish_heartbeat(self) -> None:
+        med_s = statistics.median(self._job_durations) if self._job_durations else None
+        http_url = None
+        if self._httpd is not None:
+            ip = socket.gethostbyname(socket.gethostname())
+            port = self._httpd.server_address[1]
+            http_url = f"http://{ip}:{port}"
+        self.registry.publish_heartbeat(
+            self.tier,
+            {
+                "status": "ready",
+                "http_url": http_url,
+                "hostname": socket.gethostname(),
+                "pid": os.getpid(),
+                "queue_depth": self.queue.queue_depth(),
+                "median_job_s": round(med_s, 3) if med_s is not None else None,
+                "backend": self.backend.info(),
+            },
+        )
+
+    def start_http(self) -> int:
+        worker = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def _send(self, code: int, body: dict[str, Any]) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                if self.path == "/healthz":
+                    self._send(200, {"ok": True, "tier": worker.tier, "queue_depth": worker.queue.queue_depth()})
+                elif self.path.startswith("/v1/jobs/"):
+                    jid = self.path.split("/v1/jobs/", 1)[1].strip("/")
+                    self._send(200, worker.queue.get_status(jid))
+                else:
+                    self._send(404, {"error": "not found"})
+
+            def do_POST(self) -> None:
+                if self.path == "/v1/jobs":
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    res = worker.queue.enqueue(body["payload"], job_id=body.get("job_id"))
+                    self._send(200, res)
+                else:
+                    self._send(404, {"error": "not found"})
+
+        class ReusableTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        self._httpd = ReusableTCPServer(("0.0.0.0", self.http_port), Handler)
+        port = self._httpd.server_address[1]
+        threading.Thread(target=self._httpd.serve_forever, daemon=True).start()
+        self._publish_heartbeat()
+        return port
+
+    def run_forever(self, poll_interval_s: float = 0.2, heartbeat_interval_s: float = 10.0) -> None:
+        self.start_http()
+        last_hb = time.monotonic()
+        while not self._stop.is_set():
+            receipt = self.process_one_queued_job()
+            now = time.monotonic()
+            if receipt is None:
+                if now - last_hb >= heartbeat_interval_s:
+                    self._publish_heartbeat()
+                    last_hb = now
+                time.sleep(poll_interval_s)
+            else:
+                last_hb = now
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._httpd is not None:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._httpd = None

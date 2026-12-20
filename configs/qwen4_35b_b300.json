@@ -1,0 +1,31 @@
+{
+  "target": "Qwen4-35B-A3B",
+  "model_path": "/gpfs/share_weaver-data/models/Qwen/Qwen4-35B-A3B",
+  "hardware": "4xB300 SM103 (2xB300 Fast Tier + 2xB300 Slow Tier)",
+  "image": "harbor.local.clusters/bp/sglang-k31@sha256:8429941c1637606ae18536fd865657514222219bc53af628b540f3028b994c49",
+  "tiers": ["fast", "slow"],
+  "fast_tier": {
+    "gpus": 2,
+    "tp_size": 2,
+    "ep_size": 1,
+    "fast_layers": 12,
+    "mem_fraction_static": 0.78
+  },
+  "slow_tier": {
+    "gpus": 2,
+    "tp_size": 2,
+    "ep_size": 1,
+    "fast_layers": 40,
+    "mem_fraction_static": 0.78
+  },
+  "agent": {
+    "harness": "antigravity",
+    "model": "gemini-4-neon-high",
+    "effort": "high",
+    "workers": 4
+  },
+  "eval": {
+    "agentx_dir": "/gpfs/shared_data/maas/agentx-kit",
+    "maas_replay_dir": "/gpfs/shared_data/maas/replay-datasets/k31-20261216-1100-1130"
+  }
+}
