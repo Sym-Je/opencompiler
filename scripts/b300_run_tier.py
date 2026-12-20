@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
+
+os.umask(0o000)
 
 from opencompiler.engine.sglang_backend import SGLangEngineBackend
 from opencompiler.engine.worker_server import MockEngineBackend, PersistentTierWorker
