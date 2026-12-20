@@ -63,6 +63,20 @@ class CompilerTools:
             data.setdefault(content_sha256, entry)
             atomic_json(self.dedup_index_path, data)
 
+    def _candidate_one_liner(self, cid: str) -> str:
+        fp = self.published_dir / cid / "forward.py"
+        if not fp.is_file():
+            return ""
+        try:
+            text = fp.read_text(encoding="utf-8", errors="replace")[:600]
+            for line in text.splitlines():
+                s = line.strip().strip('"\'').strip()
+                if s and not s.startswith("#") and not s.startswith("from ") and not s.startswith("import "):
+                    return s[:120]
+        except Exception:
+            pass
+        return ""
+
     def _champions_summary(self) -> dict[str, Any]:
         champions: dict[str, Any] = {}
         for tier in self.clients:
@@ -72,7 +86,10 @@ class CompilerTools:
             tdir = self.measurements_dir / tier
             if tdir.is_dir():
                 for p in tdir.glob("*.json"):
-                    row = json.loads(p.read_text(encoding="utf-8"))
+                    try:
+                        row = json.loads(p.read_text(encoding="utf-8"))
+                    except Exception:
+                        continue
                     res = row.get("result") or {}
                     sp = res.get("speedup")
                     if row.get("ok") and res.get("valid") and isinstance(sp, (int, float)) and sp > best_speedup:
@@ -86,24 +103,89 @@ class CompilerTools:
             }
         return champions
 
+    def _leaderboard_and_rejections(self, top_k: int = 5) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
+        boards: dict[str, list[dict[str, Any]]] = {}
+        slow_rejects: list[tuple[float, dict[str, Any]]] = []
+        for tier in self.clients:
+            best_by_cid: dict[str, dict[str, Any]] = {}
+            tdir = self.measurements_dir / tier
+            if tdir.is_dir():
+                for p in tdir.glob("*.json"):
+                    try:
+                        row = json.loads(p.read_text(encoding="utf-8"))
+                    except Exception:
+                        continue
+                    res = row.get("result") or {}
+                    if res.get("action") != "evaluate_candidate":
+                        continue
+                    cid = str(res.get("candidate_id") or "")
+                    sp = res.get("speedup")
+                    aba = res.get("paired_aba") or {}
+                    if row.get("ok") and res.get("valid") and isinstance(sp, (int, float)):
+                        prev = best_by_cid.get(cid)
+                        if prev is None or float(sp) > prev["speedup"]:
+                            best_by_cid[cid] = {
+                                "candidate_id": cid,
+                                "speedup": round(float(sp), 4),
+                                "baseline_ms": round(float(aba.get("baseline_median_ms", 0.0)), 4),
+                                "candidate_ms": round(float(aba.get("candidate_median_ms", 0.0)), 4),
+                                "summary": self._candidate_one_liner(cid),
+                            }
+                    elif tier == "slow":
+                        kv = res.get("kv_verification") or {}
+                        reason = str(res.get("error") or "")
+                        if not reason:
+                            if kv.get("passed") is False:
+                                c_cos = (kv.get("cold_check") or {}).get("min_cosine")
+                                k_cos = (kv.get("cached_prefix_check") or {}).get("min_cosine")
+                                reason = f"KV_FAIL(cold_cos={c_cos}, cached_cos={k_cos})"
+                            elif aba.get("valid") is False:
+                                reason = f"ABA_NOISE(cv={aba.get('max_cv_pct')}, drift={aba.get('drift_pct')})"
+                        slow_rejects.append(
+                            (
+                                float(row.get("ended_at") or p.stat().st_mtime),
+                                {
+                                    "candidate_id": cid,
+                                    "raw_speedup": round(float(aba["speedup"]), 4) if aba.get("speedup") else None,
+                                    "reason": reason[:140],
+                                },
+                            )
+                        )
+            boards[tier] = sorted(best_by_cid.values(), key=lambda x: x["speedup"], reverse=True)[:top_k]
+        slow_rejects.sort(key=lambda x: x[0], reverse=True)
+        return boards, [x[1] for x in slow_rejects[:5]]
+
     def call(self, name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         args = args or {}
 
         if name == "protocol_status":
+            leaderboard, slow_rejects = self._leaderboard_and_rejections(top_k=5)
             return {
                 "worker": self.worker,
                 "target": self.config.get("target"),
-                "hardware": self.config.get("hardware", "4xB300 (2 Fast + 2 Slow)"),
+                "hardware": self.config.get("hardware", "2xB300 (1 Fast + 1 Slow)"),
                 "tiers": {t: c.tier_status() for t, c in self.clients.items()},
                 "champions": self._champions_summary(),
+                "leaderboard": leaderboard,
+                "recent_slow_rejections": slow_rejects,
+                "pinned_board_notes": self.board.pinned(limit=8),
                 "sglang_source_root": self.config.get("sglang_source_root"),
             }
 
         if name == "board_post":
-            return self.board.post(self.worker, args["message"], candidate_id=args.get("candidate_id"))
+            return self.board.post(
+                self.worker,
+                args["message"],
+                candidate_id=args.get("candidate_id"),
+                pin=bool(args.get("pin", False)),
+            )
 
         if name == "board_read":
-            return self.board.read(limit=args.get("limit", 20), before_id=args.get("before_id"))
+            return self.board.read(
+                limit=args.get("limit", 20),
+                before_id=args.get("before_id"),
+                query=args.get("query"),
+            )
 
         if name == "publish_candidate":
             src = _inside(self.workspace, args["directory"])
@@ -267,24 +349,26 @@ def tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "board_post",
-            "description": "Broadcast a concise finding, speedup, or dead-end to sibling parallel agents.",
+            "description": "Broadcast a concise finding, speedup, or dead-end to sibling parallel agents (set pin=true for permanent hardware/bug rules).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "message": {"type": "string"},
                     "candidate_id": {"type": "string"},
+                    "pin": {"type": "boolean"},
                 },
                 "required": ["message"],
             },
         },
         {
             "name": "board_read",
-            "description": "Read recent findings from sibling parallel agents to avoid redundant work and combine wins.",
+            "description": "Read recent findings (and pinned notes) from sibling parallel agents; optional substring query filter.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "limit": {"type": "integer"},
                     "before_id": {"type": "string"},
+                    "query": {"type": "string"},
                 },
             },
         },

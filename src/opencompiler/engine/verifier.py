@@ -171,3 +171,45 @@ def verify_kv_preservation(
         "cold_check": cold,
         "cached_prefix_check": cached,
     }
+
+
+def verify_hidden_state_panel(
+    ref_panel: Sequence[Sequence[float]],
+    cand_panel: Sequence[Sequence[float]],
+    *,
+    min_cosine: float = 0.995,
+    max_rel_l2: float = 0.08,
+) -> dict[str, Any]:
+    """Compare last-layer hidden-state probes directly (eliminates truncated-layer lm_head noise on Fast Tier)."""
+    if len(ref_panel) != len(cand_panel) or not ref_panel:
+        return {"passed": False, "error": "Empty or mismatched hidden-state panels", "cases": 0}
+    cosines: list[float] = []
+    rel_l2s: list[float] = []
+    all_finite = True
+    for ref_row, cand_row in zip(ref_panel, cand_panel):
+        if len(ref_row) != len(cand_row) or not ref_row:
+            return {"passed": False, "error": "Mismatched hidden-state vector width", "cases": len(ref_panel)}
+        row_fin = all(math.isfinite(x) for x in ref_row) and all(math.isfinite(x) for x in cand_row)
+        if not row_fin:
+            all_finite = False
+            cosines.append(0.0)
+            rel_l2s.append(999.0)
+            continue
+        cos, _ = cosine_and_max_diff(ref_row, cand_row)
+        diff_sq = sum((a - b) * (a - b) for a, b in zip(ref_row, cand_row))
+        ref_sq = sum(a * a for a in ref_row)
+        rel_l2 = math.sqrt(diff_sq) / max(1e-8, math.sqrt(ref_sq))
+        cosines.append(_safe_float(cos, fallback=0.0))
+        rel_l2s.append(_safe_float(rel_l2, fallback=999.0))
+
+    worst_cos = min(cosines)
+    worst_rel_l2 = max(rel_l2s)
+    passed = all_finite and worst_cos >= min_cosine and worst_rel_l2 <= max_rel_l2
+    return {
+        "passed": passed,
+        "all_finite": all_finite,
+        "cases": len(ref_panel),
+        "min_cosine": round(worst_cos, 6),
+        "max_rel_l2": round(worst_rel_l2, 6),
+        "thresholds": {"min_cosine": min_cosine, "max_rel_l2": max_rel_l2},
+    }

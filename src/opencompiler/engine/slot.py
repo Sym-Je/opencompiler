@@ -173,6 +173,7 @@ class CandidateSlot:
                 baseline_forward=self.baseline,
                 rank=self.rank,
                 replace_at_commit=self.patches.add,
+                replace_dict_item=self.patches.add_dict_item,
                 bundle_dir=bundle_dir,
             )
             handle = build_fn(ctx)

@@ -23,8 +23,8 @@ def build_worker_prompt(
 Goal: Make the forward pass of `{model_name}` on `{hardware_desc}` as fast as possible on real traffic while preserving strict numerical & KV-cache correctness.
 
 Hard Contract:
-1. Create a candidate subdirectory in your workspace with `forward.py` defining `def build(context):` returning an object with `def forward(self, *args, **kwargs):` (and optional `close()`). `context` exposes `context.model`, `context.model_runner`, `context.baseline_forward`, `context.rank`, `context.replace_at_commit(owner, attr_name, replacement)`, and `context.bundle_dir`.
-2. Apply any module/kernel patches ONLY via `context.replace_at_commit(owner, attr_name, replacement)` so every reload and rollback is atomic. Never mutate global modules outside `replace_at_commit` and never mutate resident model weights or KV pools.
+1. Create a candidate subdirectory in your workspace with `forward.py` defining `def build(context):` returning an object with `def forward(self, *args, **kwargs):` (and optional `close()`). `context` exposes `context.model`, `context.model_runner`, `context.baseline_forward`, `context.rank`, `context.replace_at_commit(owner, attr_name, replacement)`, `context.replace_dict_item(target_dict, key, value)`, and `context.bundle_dir`.
+2. Apply any module/kernel/dict patches ONLY via `context.replace_at_commit(...)` or `context.replace_dict_item(...)` so every reload and rollback is atomic. Never mutate global modules or tactic dicts in-place outside transactional patches, and never mutate resident model weights or KV pools.
 3. All optimizations must be CUDA-Graph-safe (no `.item()` or `torch.cuda.synchronize()` inside hot `forward`) and must not introduce lossy quantization.
 4. Unrestricted optimization space: inspect raw SGLang source at `{sglang_source_root}` directly (this model runs via `srt/models/qwen4_exp.py`); write custom Triton/CUDA/PTX kernels, fuse communication/epilogues, tune vendor library tiles/configs, remove dead/padded work, or dispatch conditionally by batch size.
 

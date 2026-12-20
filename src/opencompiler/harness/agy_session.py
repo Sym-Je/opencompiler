@@ -47,6 +47,28 @@ def resolve_agy_bin(explicit: str | None = None) -> str:
     raise FileNotFoundError(f"Antigravity CLI (`agy`) not found at {candidate!r} or in PATH")
 
 
+_TRANSIENT_ERROR_PATTERNS = (
+    "bad gateway",
+    "oauth2.googleapis.com",
+    "loadcodeassist",
+    "forbidden",
+    "not recognized as a known model",
+    "stream reading",
+    "connection reset",
+    "tls handshake timeout",
+    "eof",
+    "502",
+    "503",
+    "429",
+    "temporarily unavailable",
+)
+
+
+def is_transient_transport_error(stderr_text: str) -> bool:
+    low = (stderr_text or "").lower()
+    return any(pat in low for pat in _TRANSIENT_ERROR_PATTERNS)
+
+
 def invoke_agy_turn(
     prompt: str,
     workspace: Path,
@@ -188,10 +210,18 @@ def invoke_agy_turn(
 
     model_verified = observed_model == model
     status_ok = final_result.get("status") == "SUCCESS"
+    stderr_text = ""
+    try:
+        stderr_text = (output_dir / "stderr.log").read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    ok_flag = proc.returncode == 0 and not timed_out and not reader_errors and model_verified and status_ok
+    transient = (not ok_flag) and (not timed_out) and is_transient_transport_error(stderr_text)
     result = {
-        "ok": proc.returncode == 0 and not timed_out and not reader_errors and model_verified and status_ok,
+        "ok": ok_flag,
         "exit_code": proc.returncode,
         "timed_out": timed_out,
+        "transient_error": transient,
         "reader_errors": reader_errors,
         "elapsed_s": round(time.monotonic() - started, 3),
         "model": model,

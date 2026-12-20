@@ -165,35 +165,49 @@ class SGLangEngineBackend(EngineBackendAdapter):
             "ignore_eos": True,
         }
         self.reset_timing()
+        capture_hidden = bool(collect_logits and self.tier == "fast")
+        if capture_hidden:
+            try:
+                self._rpc({"action": "set_hidden_capture", "enabled": True, "clear": True})
+            except Exception:
+                capture_hidden = False
         t0 = time.monotonic()
-        if collect_logits:
-            # Evaluate each verification prompt deterministically at bs=1 to eliminate
-            # dynamic batch-splitting Split-K non-determinism while still testing
-            # exact cold-prefill and reused-prefix KV cache paths.
-            outputs = []
-            for p in prompts:
-                res_one = self.engine.generate(
-                    [p],
+        try:
+            if collect_logits:
+                # Evaluate each verification prompt deterministically at bs=1 to eliminate
+                # dynamic batch-splitting Split-K non-determinism while still testing
+                # exact cold-prefill and reused-prefix KV cache paths.
+                outputs = []
+                for p in prompts:
+                    res_one = self.engine.generate(
+                        [p],
+                        sampling_params=sampling_params,
+                        return_logprob=True,
+                        top_logprobs_num=8,
+                    )
+                    if isinstance(res_one, list):
+                        outputs.extend(res_one)
+                    else:
+                        outputs.append(res_one)
+            else:
+                outputs = self.engine.generate(
+                    prompts,
                     sampling_params=sampling_params,
-                    return_logprob=True,
-                    top_logprobs_num=8,
+                    return_logprob=False,
+                    top_logprobs_num=0,
                 )
-                if isinstance(res_one, list):
-                    outputs.extend(res_one)
-                else:
-                    outputs.append(res_one)
-        else:
-            outputs = self.engine.generate(
-                prompts,
-                sampling_params=sampling_params,
-                return_logprob=False,
-                top_logprobs_num=0,
-            )
+        finally:
+            if capture_hidden:
+                try:
+                    self._rpc({"action": "set_hidden_capture", "enabled": False, "clear": False})
+                except Exception:
+                    pass
         wall_s = max(1e-6, time.monotonic() - t0)
         snap = self.timing_snapshot()
         timing = snap.get("timing") or {}
         buckets = timing.get("buckets") or {}
         slot_info = snap.get("slot") or {}
+        hidden_probes = snap.get("hidden_probes") or []
 
         # Prefer pure-GPU decode bucket timing over CPU wall clock!
         decode_ms = [
@@ -228,6 +242,7 @@ class SGLangEngineBackend(EngineBackendAdapter):
             "gpu_buckets": buckets,
             "forward_modes": slot_info.get("forward_modes"),
             "logits": logits,
+            "hidden_probes": hidden_probes,
         }
 
     def profile_cupti(self, prompts: list[str], *, max_new_tokens: int = 16) -> dict[str, Any]:

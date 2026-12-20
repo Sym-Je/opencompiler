@@ -93,6 +93,23 @@ class FileQueueTransport:
     def queue_depth(self) -> int:
         return sum(1 for _ in self.pending_dir.glob("*.json")) + sum(1 for _ in self.running_dir.glob("*.json"))
 
+    def recover_orphaned_running(self, reason: str = "GPU_WORKER_CRASHED_DURING_EVAL") -> list[str]:
+        """Fail any leftover running/*.json files after a worker crash so callers receive immediate receipts."""
+        recovered: list[str] = []
+        for rp in sorted(self.running_dir.glob("*.json")):
+            try:
+                data = json.loads(rp.read_text(encoding="utf-8"))
+                jid = data.get("job_id")
+                self.complete(rp, {"ok": False, "error": reason, "recovered_after_crash": True}, ok=False)
+                if jid:
+                    recovered.append(str(jid))
+            except Exception:
+                try:
+                    rp.unlink()
+                except FileNotFoundError:
+                    pass
+        return recovered
+
 
 class TierRegistry:
     """Tracks live B300 tier endpoints (fast / slow) on shared GPFS."""

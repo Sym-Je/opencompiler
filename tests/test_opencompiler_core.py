@@ -279,6 +279,65 @@ class TestOpenCompilerCore(unittest.TestCase):
             self.assertTrue(score["passed_gate"])
             self.assertEqual(score["pairwise_accuracy_pct"], 100.0)
 
+    def test_dict_item_transactional_patches(self) -> None:
+        from opencompiler.engine.patches import CandidatePatches
+
+        tactics = {"existing": (1, 2), "keep": 99}
+        p = CandidatePatches()
+        p.add_dict_item(tactics, "existing", (4, 8))
+        p.add_dict_item(tactics, "inserted", (16, 10))
+        self.assertEqual(p.commit(), 2)
+        self.assertEqual(tactics["existing"], (4, 8))
+        self.assertEqual(tactics["inserted"], (16, 10))
+        p.restore()
+        self.assertEqual(tactics, {"existing": (1, 2), "keep": 99})
+
+    def test_hidden_state_verifier_and_orphan_recovery(self) -> None:
+        from opencompiler.engine.queue_transport import FileQueueTransport
+        from opencompiler.engine.verifier import verify_hidden_state_panel
+
+        ref = [[1.0, -2.0, 0.5, 3.0], [0.2, 0.4, -0.8, 1.5]]
+        ok = verify_hidden_state_panel(ref, [[1.01, -1.99, 0.5, 3.01], [0.2, 0.4, -0.79, 1.51]])
+        self.assertTrue(ok["passed"])
+        bad = verify_hidden_state_panel(ref, [[-1.0, 2.0, 0.5, 3.0], [0.2, 0.4, -0.8, 1.5]])
+        self.assertFalse(bad["passed"])
+        nan_bad = verify_hidden_state_panel(ref, [[float("nan"), -2.0, 0.5, 3.0], [0.2, 0.4, -0.8, 1.5]])
+        self.assertFalse(nan_bad["passed"])
+        self.assertFalse(nan_bad["all_finite"])
+
+        with tempfile.TemporaryDirectory() as td:
+            q = FileQueueTransport(Path(td) / "fast")
+            enq = q.enqueue({"action": "evaluate_candidate", "candidate_id": "c-crash"})
+            claimed = q.claim_next()
+            self.assertIsNotNone(claimed)
+            # Simulate worker crash & restart
+            recovered = q.recover_orphaned_running("GPU_CRASH_SIM")
+            self.assertEqual(recovered, [enq["job_id"]])
+            st = q.get_status(enq["job_id"])
+            self.assertEqual(st["kind"], "failed")
+            self.assertFalse(st["ok"])
+            self.assertEqual(q.queue_depth(), 0)
+
+    def test_transient_error_classifier_and_pinned_board(self) -> None:
+        from opencompiler.harness.agy_session import is_transient_transport_error
+        from opencompiler.harness.board import SharedBoard
+
+        self.assertTrue(is_transient_transport_error('Post "https://oauth2.googleapis.com/token": Bad Gateway'))
+        self.assertTrue(is_transient_transport_error("model gemini-4-neon-high is not recognized as a known model"))
+        self.assertTrue(is_transient_transport_error("Eligibility check failed: EOF"))
+        self.assertFalse(is_transient_transport_error("SyntaxError: invalid syntax in forward.py"))
+
+        with tempfile.TemporaryDirectory() as td:
+            b = SharedBoard(Path(td) / "board.jsonl")
+            b.post("w1", "PINNED: PDL gate_ptr must sit after gdc_wait()", pin=True)
+            for i in range(5):
+                b.post("w2", f"regular update {i}")
+            rd = b.read(limit=2)
+            self.assertEqual(len(rd["messages"]), 2)
+            self.assertEqual(len(rd["pinned_messages"]), 1)
+            sr = b.read(limit=10, query="gdc_wait")
+            self.assertEqual(len(sr["messages"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

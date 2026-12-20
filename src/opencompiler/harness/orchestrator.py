@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import random
 import threading
 import time
 from pathlib import Path
@@ -203,9 +204,17 @@ def run_campaign(
                 if res.get("ok") or productive_timeout:
                     consecutive_hard_errors = 0
                     rounds_in_conv += 1
+                elif res.get("transient_error"):
+                    # Preserve conversation_id across transient proxy/OAuth/502 glitches!
+                    # Use jittered backoff to avoid 4-worker stampedes against oauth2.
+                    consecutive_hard_errors += 1
+                    jitter = random.uniform(5.0, 15.0)
+                    backoff_s = min(90.0, jitter * min(4, consecutive_hard_errors))
+                    if time.time() + backoff_s < deadline - 45.0:
+                        time.sleep(backoff_s)
                 else:
                     consecutive_hard_errors += 1
-                    # Reset conversation handle on hard errors so a broken session never wedges the worker
+                    # Reset conversation handle only on genuine non-transient session failure
                     if int(res.get("event_count", 0)) <= 2 or consecutive_hard_errors >= 2:
                         session.reset_conversation()
                         rounds_in_conv = 0

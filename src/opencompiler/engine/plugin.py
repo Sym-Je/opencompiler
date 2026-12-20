@@ -59,6 +59,59 @@ def _drain_pending_events(runner: Any, *, sync: bool = False) -> None:
             pass
 
 
+def _locate_last_decoder_layer(model: Any) -> Any | None:
+    """Model-agnostic lookup for the final transformer layer for Fast-Tier hidden-state probes."""
+    for path in (
+        ("language_model", "model", "layers"),
+        ("model", "layers"),
+        ("layers",),
+    ):
+        cur = model
+        for attr in path:
+            cur = getattr(cur, attr, None)
+            if cur is None:
+                break
+        if cur is not None and hasattr(cur, "__len__") and len(cur) > 0:
+            try:
+                return cur[-1]
+            except Exception:
+                pass
+    return None
+
+
+def _ensure_hidden_hook(slot: CandidateSlot) -> bool:
+    if getattr(slot.runner, "_opencompiler_hidden_hook_installed", False):
+        return True
+    last_layer = _locate_last_decoder_layer(slot.model)
+    if last_layer is None or not hasattr(last_layer, "register_forward_hook"):
+        return False
+    slot.runner._opencompiler_hidden_capture = False
+    slot.runner._opencompiler_hidden_probes = []
+
+    def _hook(_module: Any, _inputs: Any, output: Any) -> None:
+        if not getattr(slot.runner, "_opencompiler_hidden_capture", False):
+            return
+        import torch
+
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return
+        tensor = output[0] if isinstance(output, (tuple, list)) and output else output
+        if not isinstance(tensor, torch.Tensor) or tensor.numel() == 0:
+            return
+        with torch.no_grad():
+            flat = tensor.detach().reshape(-1, tensor.shape[-1])
+            last_tok = flat[-1].float()
+            # Deterministic 64-dim stride slice + L2 norm (compact ~260 bytes on CPU)
+            step = max(1, last_tok.numel() // 64)
+            vec = last_tok[::step][:64].cpu().tolist()
+            vec.append(float(torch.linalg.vector_norm(last_tok).cpu().item()))
+            slot.runner._opencompiler_hidden_probes.append(vec)
+
+    last_layer.register_forward_hook(_hook)
+    slot.runner._opencompiler_hidden_hook_installed = True
+    return True
+
+
 def execute_rpc(scheduler: Any, payload: dict[str, Any]) -> dict[str, Any]:
     """Execute one transactional control command inside each rank's scheduler."""
     action = payload.get("action")
@@ -73,6 +126,21 @@ def execute_rpc(scheduler: Any, payload: dict[str, Any]) -> dict[str, Any]:
                 "action": action,
                 "slot": slot.snapshot(),
                 "timing": timing.summary() if timing is not None else None,
+                "hidden_probes": list(getattr(slot.runner, "_opencompiler_hidden_probes", []) or []),
+                "elapsed_s": round(time.monotonic() - t0, 4),
+            }
+
+        if action == "set_hidden_capture":
+            enabled = bool(payload.get("enabled", False))
+            installed = _ensure_hidden_hook(slot)
+            slot.runner._opencompiler_hidden_capture = enabled and installed
+            if payload.get("clear", True):
+                slot.runner._opencompiler_hidden_probes = []
+            return {
+                "ok": True,
+                "action": action,
+                "installed": installed,
+                "enabled": bool(getattr(slot.runner, "_opencompiler_hidden_capture", False)),
                 "elapsed_s": round(time.monotonic() - t0, 4),
             }
 
@@ -81,6 +149,8 @@ def execute_rpc(scheduler: Any, payload: dict[str, Any]) -> dict[str, Any]:
             timing = getattr(slot.runner, "_opencompiler_timing", None)
             if timing is not None:
                 timing.reset()
+            if hasattr(slot.runner, "_opencompiler_hidden_probes"):
+                slot.runner._opencompiler_hidden_probes = []
             return {"ok": True, "action": action, "elapsed_s": round(time.monotonic() - t0, 4)}
 
         if action == "start_cupti":
