@@ -931,5 +931,93 @@
       "elapsed_s": 38.3996
     }
   },
-  "slow_seed_job_id": "job-1797778810044-f6341c33"
+  "slow_seed_job_id": "job-1797778810044-f6341c33",
+  "slow_gen12_seed_c7261891776fd": {
+    "job_id": "job-1797779790137-a174220b",
+    "ok": true,
+    "valid": true,
+    "speedup": 1.2008660627659093,
+    "paired_aba": {
+      "valid": true,
+      "speedup": 1.2008660627659093,
+      "baseline_median_ms": 5.523117403830252,
+      "candidate_median_ms": 4.599278450012206,
+      "drift_pct": 0.750020362476944,
+      "max_cv_pct": 1.2101629645055547
+    },
+    "graph_audit": {
+      "ok": true,
+      "total_host_nodes": 0,
+      "total_kernel_nodes": 4819
+    },
+    "memory_contract": {
+      "weights_ok": true,
+      "kv_pool_ok": true,
+      "param_count": 1185,
+      "kv_tensor_count": 21
+    },
+    "kv_verification": {
+      "passed": true,
+      "cold_check": {
+        "passed": true,
+        "all_finite": true,
+        "cases": 8,
+        "min_cosine": 0.986966,
+        "max_abs_diff": 1.044017,
+        "max_js_div": 0.012866,
+        "thresholds": {
+          "min_cosine": 0.95,
+          "max_abs_diff": 2.5,
+          "max_js_div": 0.08,
+          "min_top1_agreement": 0.875
+        },
+        "top1_agreement": 1.0
+      },
+      "cached_prefix_check": {
+        "passed": true,
+        "all_finite": true,
+        "cases": 8,
+        "min_cosine": 0.97697,
+        "max_abs_diff": 1.462752,
+        "max_js_div": 0.016982,
+        "thresholds": {
+          "min_cosine": 0.95,
+          "max_abs_diff": 2.5,
+          "max_js_div": 0.08,
+          "min_top1_agreement": 0.875
+        },
+        "top1_agreement": 1.0
+      },
+      "multistep_decode_check": {
+        "passed": true,
+        "cases": 8,
+        "total_tokens": 64,
+        "matched_tokens": 46,
+        "token_match_rate": 0.7188,
+        "avg_exact_prefix_len": 5.5,
+        "step1_decode_check": {
+          "passed": true,
+          "all_finite": true,
+          "cases": 8,
+          "min_cosine": 0.895962,
+          "max_abs_diff": 1.390475,
+          "max_js_div": 0.154058,
+          "thresholds": {
+            "min_cosine": 0.85,
+            "max_abs_diff": 4.0,
+            "max_js_div": 0.25,
+            "min_top1_agreement": 0.875
+          },
+          "top1_agreement": 1.0
+        },
+        "thresholds": {
+          "min_step1_top1": 0.875,
+          "min_step1_cosine": 0.85,
+          "max_step1_js": 0.25,
+          "min_token_match_rate": 0.55
+        }
+      }
+    },
+    "elapsed_s": 43.1
+  }
 }
