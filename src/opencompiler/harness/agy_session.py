@@ -248,6 +248,15 @@ class AgyWorkerSession:
             }
             atomic_json(self.state_path, self.state)
 
+    @property
+    def has_conversation(self) -> bool:
+        return bool(self.state.get("conversation_id"))
+
+    def reset_conversation(self) -> None:
+        self.state["conversation_id"] = None
+        self.state["last_updated_at"] = time.time()
+        atomic_json(self.state_path, self.state)
+
     def run_round(self, prompt: str, *, timeout_s: float = 600.0) -> dict[str, Any]:
         self.state["round"] += 1
         rnd = self.state["round"]

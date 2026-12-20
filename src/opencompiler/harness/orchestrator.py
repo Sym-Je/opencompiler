@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,59 @@ from typing import Any
 from ..engine.artifacts import atomic_json
 from .agy_session import AgyWorkerSession, DEFAULT_MODEL
 from .prompt import build_worker_prompt
+
+
+def _sync_campaign_measurements(run_dir: Path, runtime_dir: Path) -> dict[str, Any]:
+    """Copy completed campaign job receipts from queues/*/done into run_dir/measurements and compute champions."""
+    pub_dir = run_dir / "published"
+    pub_ids = {p.parent.name for p in pub_dir.glob("*/manifest.json")} if pub_dir.is_dir() else set()
+    stats: dict[str, Any] = {"published_count": len(pub_ids), "tiers": {}}
+    for tier in ("fast", "slow"):
+        mdir = run_dir / "measurements" / tier
+        mdir.mkdir(parents=True, exist_ok=True)
+        done_dir = runtime_dir / "queues" / tier / "done"
+        if done_dir.is_dir():
+            for dpath in done_dir.glob("*.json"):
+                dst = mdir / dpath.name
+                if dst.exists():
+                    continue
+                try:
+                    d = json.loads(dpath.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                cid = (d.get("payload") or {}).get("candidate_id") or (d.get("result") or {}).get("candidate_id")
+                if cid in pub_ids:
+                    try:
+                        dst.write_text(dpath.read_text(encoding="utf-8"), encoding="utf-8")
+                    except Exception:
+                        pass
+        evals = 0
+        valid = 0
+        best_sp = 1.0
+        best_cid = "baseline"
+        for p in mdir.glob("*.json"):
+            try:
+                d = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            res = d.get("result") or {}
+            if res.get("action") == "evaluate_candidate":
+                evals += 1
+                sp = res.get("speedup")
+                if d.get("ok") and res.get("valid") and isinstance(sp, (int, float)):
+                    valid += 1
+                    if float(sp) > best_sp:
+                        best_sp = float(sp)
+                        best_cid = str(res.get("candidate_id") or "unknown")
+        stats["tiers"][tier] = {
+            "evals": evals,
+            "valid": valid,
+            "best_speedup": round(best_sp, 4),
+            "best_candidate_id": best_cid,
+        }
+    bpath = run_dir / "board.jsonl"
+    stats["board_posts"] = len([x for x in bpath.read_text(encoding="utf-8").splitlines() if x.strip()]) if bpath.is_file() else 0
+    return stats
 
 
 def run_campaign(
@@ -22,7 +76,8 @@ def run_campaign(
     num_workers: int = 4,
     budget_minutes: int = 120,
     model: str = DEFAULT_MODEL,
-    round_timeout_s: float = 1500.0,
+    round_timeout_s: float = 1200.0,
+    rotate_context_every: int = 3,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     run_dir = run_dir.resolve()
@@ -38,6 +93,8 @@ def run_campaign(
         "budget_minutes": budget_minutes,
         "num_workers": num_workers,
         "model": model,
+        "round_timeout_s": round_timeout_s,
+        "rotate_context_every": rotate_context_every,
         "workers": {},
     }
 
@@ -48,6 +105,29 @@ def run_campaign(
 
     sglang_src = cfg.get("sglang_source_root", "/sgl-workspace/sglang/python/sglang")
     add_dirs = (Path(sglang_src),) if Path(sglang_src).is_dir() else ()
+    status_lock = threading.Lock()
+    worker_live: dict[str, Any] = {}
+
+    def _write_live_status(wid: str, info: dict[str, Any]) -> None:
+        with status_lock:
+            worker_live[wid] = info
+            try:
+                snap = _sync_campaign_measurements(run_dir, runtime_dir)
+                now = time.time()
+                atomic_json(
+                    run_dir / "campaign_live_status.json",
+                    {
+                        "updated_at": now,
+                        "elapsed_minutes": round((now - started) / 60.0, 2),
+                        "remaining_minutes": round(max(0.0, (deadline - now) / 60.0), 2),
+                        "budget_minutes": budget_minutes,
+                        "model": model,
+                        "progress": snap,
+                        "workers": dict(worker_live),
+                    },
+                )
+            except Exception:
+                pass
 
     def _worker_loop(idx: int) -> dict[str, Any]:
         wid = f"neon-w{idx}"
@@ -69,38 +149,83 @@ def run_campaign(
             },
         )
         rounds = []
+        rounds_in_conv = 0
         consecutive_hard_errors = 0
+        # Start fresh conversation on new campaign invocation so stale prior context never blocks startup
+        session.reset_conversation()
         # Slight stagger prevents simultaneous startup bursts against CLI auth endpoint
-        time.sleep((idx - 1) * 2.5)
+        time.sleep((idx - 1) * 3.0)
         try:
-            prompt = build_worker_prompt(
+            base_prompt = build_worker_prompt(
                 worker_id=wid,
                 model_name=cfg.get("target", "Qwen4-35B-A3B"),
-                hardware_desc=cfg.get("hardware", "4xB300 (2 Fast + 2 Slow)"),
+                hardware_desc=cfg.get("hardware", "2xB300 (1 Fast + 1 Slow)"),
                 sglang_source_root=sglang_src,
                 budget_minutes=budget_minutes,
             )
-            while time.time() < deadline - 30.0:
+            while time.time() < deadline - 45.0:
                 remaining = max(60.0, min(round_timeout_s, deadline - time.time()))
-                turn_prompt = (
-                    prompt
-                    if not rounds
-                    else "Continue optimizing: check protocol_status, experiment_result, and board_read; push past the current Slow champion by combining peer wins and attacking remaining CUPTI hotspots."
-                )
-                res = session.run_round(turn_prompt, timeout_s=remaining)
+                # Periodic context rotation keeps long 12h sessions crisp & avoids context overflow
+                if rotate_context_every > 0 and rounds_in_conv >= rotate_context_every:
+                    session.reset_conversation()
+                    rounds_in_conv = 0
+
+                is_fresh_conv = not session.has_conversation
+                if is_fresh_conv:
+                    rem_min = max(1, int((deadline - time.time()) // 60))
+                    turn_prompt = (
+                        base_prompt
+                        + f"\n\nSession refresh note (~{rem_min} min remaining in campaign): "
+                        "Start immediately by running `protocol_status` and `board_read` (limit 25), "
+                        "inspecting your existing workspace directories, and building on the latest Slow Champion "
+                        "and peer breakthroughs (including custom Blackwell CuTeDSL/Triton/PDL/MoE/GDN/SparseAttn ideas). "
+                        "Avoid re-trying dead ends already documented on the board."
+                    )
+                else:
+                    turn_prompt = (
+                        "Continue optimizing: check `protocol_status`, `experiment_result`, and `board_read`; "
+                        "push past the current Slow champion by combining peer wins and attacking the next largest CUPTI hotspots."
+                    )
+
+                try:
+                    res = session.run_round(turn_prompt, timeout_s=remaining)
+                except Exception as exc:
+                    res = {
+                        "ok": False,
+                        "exit_code": -1,
+                        "timed_out": False,
+                        "elapsed_s": 0.0,
+                        "event_count": 0,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
                 rounds.append(res)
                 productive_timeout = bool(res.get("timed_out") and int(res.get("event_count", 0)) >= 5)
-                if res["ok"] or productive_timeout:
+                if res.get("ok") or productive_timeout:
                     consecutive_hard_errors = 0
+                    rounds_in_conv += 1
                 else:
                     consecutive_hard_errors += 1
-                    if int(res.get("event_count", 0)) <= 2:
-                        # Reset broken resume handle if a transient transport error occurred
-                        if consecutive_hard_errors >= 2:
-                            session.conversation_id = None
-                    if consecutive_hard_errors >= 5:
-                        break
-                    time.sleep(min(20.0, 5.0 * consecutive_hard_errors))
+                    # Reset conversation handle on hard errors so a broken session never wedges the worker
+                    if int(res.get("event_count", 0)) <= 2 or consecutive_hard_errors >= 2:
+                        session.reset_conversation()
+                        rounds_in_conv = 0
+                    backoff_s = min(120.0, 10.0 * (2 ** min(4, consecutive_hard_errors - 1)))
+                    if time.time() + backoff_s < deadline - 45.0:
+                        time.sleep(backoff_s)
+
+                _write_live_status(
+                    wid,
+                    {
+                        "rounds_run": len(rounds),
+                        "rounds_in_conv": rounds_in_conv,
+                        "consecutive_hard_errors": consecutive_hard_errors,
+                        "last_elapsed_s": res.get("elapsed_s"),
+                        "last_events": res.get("event_count"),
+                        "last_ok": res.get("ok"),
+                        "last_timed_out": res.get("timed_out"),
+                        "updated_at": time.time(),
+                    },
+                )
         finally:
             session.close()
         return {"worker_id": wid, "rounds_run": len(rounds), "last_round": rounds[-1] if rounds else None}
@@ -112,6 +237,7 @@ def run_campaign(
             summary["workers"][res["worker_id"]] = res
 
     summary["ended_at"] = time.time()
+    summary["final_progress"] = _sync_campaign_measurements(run_dir, runtime_dir)
     atomic_json(run_dir / "campaign_summary.json", summary)
     return summary
 
