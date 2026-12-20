@@ -1,0 +1,220 @@
+{
+  "champion_id": "c-7261891776fd",
+  "calibrated_cost_model_blind_score": {
+    "manifest_sha256": "e983cb3c506a42853b7597d5680c60e24ac3f3cd3b0fed439d9467fafeab2c26",
+    "scored_count": 6,
+    "median_abs_rel_error_pct": 4.293,
+    "mean_abs_rel_error_pct": 4.558,
+    "max_abs_rel_error_pct": 10.141,
+    "pairwise_correct": 15,
+    "pairwise_total": 15,
+    "pairwise_accuracy_pct": 100.0,
+    "passed_gate": true,
+    "rows": [
+      {
+        "id": "N1_TPa1_TPm1_EP1_DP1_B16_L1024",
+        "predicted_ms": 5.5374,
+        "measured_ms": 5.7212,
+        "rel_error_pct": -3.213
+      },
+      {
+        "id": "N1_TPa1_TPm1_EP1_DP1_B16_L16384",
+        "predicted_ms": 5.5374,
+        "measured_ms": 5.4745,
+        "rel_error_pct": 1.149
+      },
+      {
+        "id": "N1_TPa1_TPm1_EP1_DP1_B24_L1024",
+        "predicted_ms": 6.4383,
+        "measured_ms": 6.5482,
+        "rel_error_pct": -1.678
+      },
+      {
+        "id": "N1_TPa1_TPm1_EP1_DP1_B2_L1024",
+        "predicted_ms": 3.9713,
+        "measured_ms": 4.2155,
+        "rel_error_pct": -5.793
+      },
+      {
+        "id": "N1_TPa1_TPm1_EP1_DP1_B48_L1024",
+        "predicted_ms": 9.1567,
+        "measured_ms": 8.3136,
+        "rel_error_pct": 10.141
+      },
+      {
+        "id": "N1_TPa1_TPm1_EP1_DP1_B4_L1024",
+        "predicted_ms": 4.194,
+        "measured_ms": 4.4322,
+        "rel_error_pct": -5.374
+      }
+    ]
+  },
+  "multi_concurrency_comparison": [
+    {
+      "batch_size": 1,
+      "context_len": 1024,
+      "baseline_step_ms": 3.891,
+      "champion_step_ms": 3.5373,
+      "step_speedup": 1.1,
+      "baseline_output_tps": 108.85,
+      "champion_output_tps": 103.12,
+      "output_tps_speedup": 0.9474,
+      "baseline_user_tps": 108.85,
+      "champion_user_tps": 103.12
+    },
+    {
+      "batch_size": 2,
+      "context_len": 1024,
+      "baseline_step_ms": 4.2155,
+      "champion_step_ms": 3.5519,
+      "step_speedup": 1.1868,
+      "baseline_output_tps": 134.85,
+      "champion_output_tps": 126.15,
+      "output_tps_speedup": 0.9355,
+      "baseline_user_tps": 67.42,
+      "champion_user_tps": 63.08
+    },
+    {
+      "batch_size": 4,
+      "context_len": 1024,
+      "baseline_step_ms": 4.4322,
+      "champion_step_ms": 3.6012,
+      "step_speedup": 1.2308,
+      "baseline_output_tps": 267.88,
+      "champion_output_tps": 252.15,
+      "output_tps_speedup": 0.9413,
+      "baseline_user_tps": 66.97,
+      "champion_user_tps": 63.04
+    },
+    {
+      "batch_size": 8,
+      "context_len": 1024,
+      "baseline_step_ms": 4.8188,
+      "champion_step_ms": 3.9338,
+      "step_speedup": 1.225,
+      "baseline_output_tps": 519.68,
+      "champion_output_tps": 514.82,
+      "output_tps_speedup": 0.9906,
+      "baseline_user_tps": 64.96,
+      "champion_user_tps": 64.35
+    },
+    {
+      "batch_size": 16,
+      "context_len": 1024,
+      "baseline_step_ms": 5.7212,
+      "champion_step_ms": 4.5937,
+      "step_speedup": 1.2454,
+      "baseline_output_tps": 980.5,
+      "champion_output_tps": 988.67,
+      "output_tps_speedup": 1.0083,
+      "baseline_user_tps": 61.28,
+      "champion_user_tps": 61.79
+    },
+    {
+      "batch_size": 16,
+      "context_len": 16384,
+      "baseline_step_ms": 5.4745,
+      "champion_step_ms": 4.3971,
+      "step_speedup": 1.245,
+      "baseline_output_tps": 726.03,
+      "champion_output_tps": 733.63,
+      "output_tps_speedup": 1.0105,
+      "baseline_user_tps": 45.38,
+      "champion_user_tps": 45.85
+    },
+    {
+      "batch_size": 24,
+      "context_len": 1024,
+      "baseline_step_ms": 6.5482,
+      "champion_step_ms": 5.5653,
+      "step_speedup": 1.1766,
+      "baseline_output_tps": 1384.96,
+      "champion_output_tps": 1384.09,
+      "output_tps_speedup": 0.9994,
+      "baseline_user_tps": 57.71,
+      "champion_user_tps": 57.67
+    },
+    {
+      "batch_size": 32,
+      "context_len": 1024,
+      "baseline_step_ms": 7.4453,
+      "champion_step_ms": 6.5333,
+      "step_speedup": 1.1396,
+      "baseline_output_tps": 1771.85,
+      "champion_output_tps": 1769.85,
+      "output_tps_speedup": 0.9989,
+      "baseline_user_tps": 55.37,
+      "champion_user_tps": 55.31
+    },
+    {
+      "batch_size": 48,
+      "context_len": 1024,
+      "baseline_step_ms": 8.3136,
+      "champion_step_ms": 7.4179,
+      "step_speedup": 1.1207,
+      "baseline_output_tps": 2507.75,
+      "champion_output_tps": 2492.0,
+      "output_tps_speedup": 0.9937,
+      "baseline_user_tps": 52.24,
+      "champion_user_tps": 51.92
+    }
+  ],
+  "locked_cohort_reproducibility": [
+    {
+      "run": 1,
+      "job_id": "job-1797759782097-2f2c4d93",
+      "ok": true,
+      "wall_s": 30.6,
+      "swap_s": 6.1323,
+      "speedup": 1.20663766323019,
+      "raw_speedup": 1.20663766323019,
+      "baseline_ms": 5.579869954816756,
+      "champion_ms": 4.624312769982122,
+      "max_cv_pct": 1.421921126671394,
+      "drift_pct": 1.7223945363509154,
+      "kv_passed": true,
+      "cold_top1": 1.0,
+      "cached_top1": 1.0,
+      "cold_cos": 0.97424,
+      "cached_cos": 0.96823
+    },
+    {
+      "run": 2,
+      "job_id": "job-1797759812693-6c0a6719",
+      "ok": false,
+      "wall_s": 30.1,
+      "swap_s": 6.1216,
+      "speedup": null,
+      "raw_speedup": 1.2077505910814827,
+      "baseline_ms": 5.559912743106965,
+      "champion_ms": 4.60352723829208,
+      "max_cv_pct": 1.758070774445391,
+      "drift_pct": 2.6793639251027006,
+      "kv_passed": true,
+      "cold_top1": 1.0,
+      "cached_top1": 1.0,
+      "cold_cos": 0.983362,
+      "cached_cos": 0.967924
+    },
+    {
+      "run": 3,
+      "job_id": "job-1797759842791-f9926107",
+      "ok": true,
+      "wall_s": 30.6,
+      "swap_s": 6.3542,
+      "speedup": 1.2047120681005408,
+      "raw_speedup": 1.2047120681005408,
+      "baseline_ms": 5.526785004523491,
+      "champion_ms": 4.5876397778910984,
+      "max_cv_pct": 1.0130923861408407,
+      "drift_pct": 1.0669648194196166,
+      "kv_passed": true,
+      "cold_top1": 1.0,
+      "cached_top1": 1.0,
+      "cold_cos": 0.98689,
+      "cached_cos": 0.972915
+    }
+  ],
+  "repro_mean_speedup": 1.2064,
+  "repro_std_speedup": 0.0015
+}

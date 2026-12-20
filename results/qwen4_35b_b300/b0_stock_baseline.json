@@ -1,0 +1,61 @@
+{
+  "kind": "b0_stock_untouched_baseline_v1",
+  "timestamp_utc": "2026-12-20T07:54:23Z",
+  "model_path": "/gpfs/users/jixinpeng/opencompiler/runtime/models/Qwen4-35B-A3B-sglang",
+  "tp_size": 1,
+  "ep_size": 1,
+  "startup_s": 555.703,
+  "num_prompts": 8,
+  "max_new_tokens": 64,
+  "median_total_tps_per_gpu": 306829.27,
+  "median_output_tps_per_gpu": 1056.53,
+  "median_per_user_tps": 132.07,
+  "output_tps_cv_pct": 52.766,
+  "repetitions": [
+    {
+      "rep": 0,
+      "wall_s": 10.5378,
+      "prompt_tokens": 148179,
+      "output_tokens": 512,
+      "total_tps_per_gpu": 14110.32,
+      "output_tps_per_gpu": 48.59,
+      "per_user_decode_tps": 6.07
+    },
+    {
+      "rep": 1,
+      "wall_s": 0.4773,
+      "prompt_tokens": 148179,
+      "output_tokens": 512,
+      "total_tps_per_gpu": 311511.48,
+      "output_tps_per_gpu": 1072.65,
+      "per_user_decode_tps": 134.08
+    },
+    {
+      "rep": 2,
+      "wall_s": 0.4743,
+      "prompt_tokens": 148179,
+      "output_tokens": 512,
+      "total_tps_per_gpu": 313523.94,
+      "output_tps_per_gpu": 1079.58,
+      "per_user_decode_tps": 134.95
+    },
+    {
+      "rep": 3,
+      "wall_s": 0.4846,
+      "prompt_tokens": 148179,
+      "output_tokens": 512,
+      "total_tps_per_gpu": 306829.27,
+      "output_tps_per_gpu": 1056.53,
+      "per_user_decode_tps": 132.07
+    },
+    {
+      "rep": 4,
+      "wall_s": 0.4846,
+      "prompt_tokens": 148179,
+      "output_tokens": 512,
+      "total_tps_per_gpu": 306811.83,
+      "output_tps_per_gpu": 1056.47,
+      "per_user_decode_tps": 132.06
+    }
+  ]
+}

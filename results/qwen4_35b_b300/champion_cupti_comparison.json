@@ -1,0 +1,318 @@
+{
+  "champion_id": "c-7261891776fd",
+  "slow_paired_aba_speedup": 1.2081349232137797,
+  "baseline_cupti": {
+    "kind": "cupti_top_kernels_v1",
+    "scored": false,
+    "total_cuda_ms": 136.015,
+    "kernels": [
+      {
+        "name": "bmm_Bfloat16_Bfloat16Bfloat16_Fp32_t128x8x128u2_s6_et128x8_m128x8x16_c1x1x1_rM_BN_transOut_schPd2x1x2x3_bN_ldgsts_ldgstsSf_rgTma_clmp_swiGlu_dynB_sm100f",
+        "pct": 12.74,
+        "total_ms": 17.3315,
+        "calls": 600
+      },
+      {
+        "name": "kernel_cutlass_kernel_sglangkernelsopsgemmdense_bf16_gemm_sm100_splitk_epilogueSplitKDenseGemmKernel_object_at__tensorptrbf16gmemalign32oi641i64_tensorptrbf16gmemalign32oi641i64_tensorptr_0",
+        "pct": 8.12,
+        "total_ms": 11.0417,
+        "calls": 2430
+      },
+      {
+        "name": "void sglang::hc_combine_kernel<4l, 2048l, true, __nv_bfloat16>(sglang::HcCombineParams)",
+        "pct": 7.76,
+        "total_ms": 10.548,
+        "calls": 1360
+      },
+      {
+        "name": "bmm_Bfloat16_Bfloat16Bfloat16_Fp32_t128x8x128u2_s6_et128x8_m128x8x16_c1x1x1_rM_BN_transOut_schPd2x1x2x3_bN_rgTma_clmp_dynB_sm100f",
+        "pct": 6.91,
+        "total_ms": 9.3932,
+        "calls": 600
+      },
+      {
+        "name": "nvjet_sm103_tst_16x64_64x16_4x1_v_bz_TNN",
+        "pct": 5.05,
+        "total_ms": 6.8663,
+        "calls": 656
+      },
+      {
+        "name": "bmm_Bfloat16_Bfloat16Bfloat16_Fp32_t128x8x128_s4_et128x8_m128x8x16_c1x1x1_rM_BN_transOut_schPd2x1x2x3_bN_ldgsts_ldgstsSf_rgTma_clmp_swiGlu_dynB_sm100f",
+        "pct": 4.48,
+        "total_ms": 6.0928,
+        "calls": 80
+      },
+      {
+        "name": "nvjet_sm103_tst_128x8_64x12_4x1_v_bz_TNT",
+        "pct": 3.92,
+        "total_ms": 5.3305,
+        "calls": 450
+      },
+      {
+        "name": "nvjet_sm103_tst_8x64_64x16_4x1_v_bz_TNN",
+        "pct": 2.98,
+        "total_ms": 4.0519,
+        "calls": 640
+      },
+      {
+        "name": "nvjet_sm103_tst_32x64_64x16_4x1_v_bz_splitK_TNN",
+        "pct": 2.93,
+        "total_ms": 3.9856,
+        "calls": 750
+      },
+      {
+        "name": "fused_recurrent_gated_delta_rule_packed_decode_kernel",
+        "pct": 2.63,
+        "total_ms": 3.5808,
+        "calls": 450
+      },
+      {
+        "name": "kernel_cutlass_kernel_flashinfergemmkernelsdense_bf16_gemm_warp_splitkCpAsyncWarpSplitKKernel_object_at__tensorptrbf16gmemalign32o2048409640961_tensorptrbf16gmemalign32o409640961_tensorpt_0",
+        "pct": 2.46,
+        "total_ms": 3.3415,
+        "calls": 600
+      },
+      {
+        "name": "bmm_Bfloat16_Bfloat16Bfloat16_Fp32_t128x8x128u2_s5_et128x8_m128x8x16_c1x1x1_rM_BN_transOut_schPd2x1x2x3_bN_rgTma_clmp_dynB_sm100f",
+        "pct": 2.31,
+        "total_ms": 3.1384,
+        "calls": 80
+      },
+      {
+        "name": "void moe::dev::routing::routingCustom::routingIndicesDynBlockKernel<moe::dev::routing::routingCustom::KernelParams<__nv_bfloat16, __nv_bfloat16, 256, 8, moe::dev::routing::TopKExpertSelect<moe::dev::routing::NoOpPreprocess, moe::dev::routing::SoftmaxPostprocess> > >(moe::dev::routing::routingCustom::KernelParams<__nv_bfloat16, __nv_bfloat16, 256, 8, moe::dev::routing::TopKExpertSelect<moe::dev::routing::NoOpPreprocess, moe::dev::routing::SoftmaxPostprocess> >)",
+        "pct": 2.27,
+        "total_ms": 3.0922,
+        "calls": 600
+      },
+      {
+        "name": "void sglang::grouped_gemma_rmsnorm_kernel<2048l, true, __nv_bfloat16>(sglang::GroupedGemmaRMSNormParams)",
+        "pct": 2.2,
+        "total_ms": 2.9955,
+        "calls": 1428
+      },
+      {
+        "name": "void moe::dev::finalize::finalizeKernel<moe::dev::finalize::KernelParams<cutlass::bfloat16_t, cutlass::bfloat16_t, 4, true> >(moe::dev::finalize::KernelParams<cutlass::bfloat16_t, cutlass::bfloat16_t, 4, true>)",
+        "pct": 2.11,
+        "total_ms": 2.87,
+        "calls": 640
+      },
+      {
+        "name": "void cublasLt::splitKreduce_kernel<32, 16, int, float, __nv_bfloat16, float, __nv_bfloat16, false, float, __nv_bfloat16, __nv_bfloat16, true, false, false, false>(cublasLt::cublasSplitKParams<float>, float const*, __nv_bfloat16 const*, float*, __nv_bfloat16*, float const*, float const*, __nv_bfloat16 const*, float const*, __nv_bfloat16*, void*, long, float*, int*, float*, float*, float const*, float const*, float const*, float const*, float const*)",
+        "pct": 1.94,
+        "total_ms": 2.6408,
+        "calls": 912
+      },
+      {
+        "name": "nvjet_sm103_tst_192x8_64x8_2x1_v_bz_TNT",
+        "pct": 1.87,
+        "total_ms": 2.5491,
+        "calls": 17
+      },
+      {
+        "name": "_sparse_gqa_chunk_prefill",
+        "pct": 1.65,
+        "total_ms": 2.245,
+        "calls": 20
+      },
+      {
+        "name": "void sglang::act_and_mul_kernel<__nv_bfloat16, (sglang::ActivationKind)0, true, false, false, false, false, false>(sglang::ActivationParams)",
+        "pct": 1.29,
+        "total_ms": 1.753,
+        "calls": 680
+      },
+      {
+        "name": "_fused_qkvzba_causal_conv1d_update_contiguous_kernel",
+        "pct": 1.14,
+        "total_ms": 1.5536,
+        "calls": 450
+      },
+      {
+        "name": "void sglang::fast_topk_detail::fast_topk_kernel<512, true>(sglang::fast_topk_detail::FastTopKParams)",
+        "pct": 1.11,
+        "total_ms": 1.5035,
+        "calls": 170
+      },
+      {
+        "name": "nvjet_sm103_tst_64x8_64x16_2x1_v_bz_TNT",
+        "pct": 1.1,
+        "total_ms": 1.4977,
+        "calls": 150
+      },
+      {
+        "name": "kernel_kernel",
+        "pct": 1.09,
+        "total_ms": 1.4875,
+        "calls": 170
+      },
+      {
+        "name": "_fused_gate_sigmoid_mul_add_kernel",
+        "pct": 1.09,
+        "total_ms": 1.4859,
+        "calls": 680
+      },
+      {
+        "name": "_qsa_fused_kv_prepare",
+        "pct": 1.09,
+        "total_ms": 1.4767,
+        "calls": 150
+      }
+    ]
+  },
+  "champion_cupti": {
+    "kind": "cupti_top_kernels_v1",
+    "scored": false,
+    "total_cuda_ms": 124.283,
+    "kernels": [
+      {
+        "name": "bmm_Bfloat16_Bfloat16Bfloat16_Fp32_t128x8x128u2_s6_et128x8_m128x8x16_c1x1x1_rM_BN_transOut_schPd2x1x2x3_bN_ldgsts_ldgstsSf_rgTma_clmp_swiGlu_dynB_sm100f",
+        "pct": 17.7,
+        "total_ms": 21.9944,
+        "calls": 640
+      },
+      {
+        "name": "kernel_cutlass_kernel_sglangkernelsopsgemmdense_bf16_gemm_sm100_splitk_epilogueSplitKDenseGemmKernel_object_at__tensorptrbf16gmemalign32oi641i64_tensorptrbf16gmemalign32oi641i64_tensorptr_0",
+        "pct": 9.47,
+        "total_ms": 11.7678,
+        "calls": 2430
+      },
+      {
+        "name": "bmm_Bfloat16_Bfloat16Bfloat16_Fp32_t128x8x128u2_s6_et128x8_m128x8x16_c1x1x1_rM_BN_transOut_schPd2x1x2x3_bN_rgTma_clmp_dynB_sm100f",
+        "pct": 9.22,
+        "total_ms": 11.4532,
+        "calls": 640
+      },
+      {
+        "name": "kernel_cutlass_kernel_flashinfergemmkernelsdense_bf16_gemm_warp_splitkCpAsyncWarpSplitKKernel_object_at__tensorptrbf16gmemalign32o12352204820481_tensorptrbf16gmemalign32o204820481_tensorp_0",
+        "pct": 4.35,
+        "total_ms": 5.4061,
+        "calls": 450
+      },
+      {
+        "name": "bmm_Bfloat16_Bfloat16Bfloat16_Fp32_t128x8x128_s4_et128x8_m128x8x16_c1x1x1_rM_BN_transOut_schPd2x1x2x3_bN_ldgsts_ldgstsSf_rgTma_clmp_swiGlu_dynB_sm100f",
+        "pct": 3.6,
+        "total_ms": 4.4752,
+        "calls": 40
+      },
+      {
+        "name": "_gdn_decode_high_occ_pdl_kernel",
+        "pct": 3.05,
+        "total_ms": 3.7897,
+        "calls": 450
+      },
+      {
+        "name": "void moe::dev::routing::routingCustom::routingIndicesDynBlockKernel<moe::dev::routing::routingCustom::KernelParams<__nv_bfloat16, __nv_bfloat16, 256, 8, moe::dev::routing::TopKExpertSelect<moe::dev::routing::NoOpPreprocess, moe::dev::routing::SoftmaxPostprocess> > >(moe::dev::routing::routingCustom::KernelParams<__nv_bfloat16, __nv_bfloat16, 256, 8, moe::dev::routing::TopKExpertSelect<moe::dev::routing::NoOpPreprocess, moe::dev::routing::SoftmaxPostprocess> >)",
+        "pct": 2.93,
+        "total_ms": 3.6421,
+        "calls": 600
+      },
+      {
+        "name": "_hc_gate_splitk_kernel",
+        "pct": 2.72,
+        "total_ms": 3.3826,
+        "calls": 1280
+      },
+      {
+        "name": "kernel_cutlass_kernel_flashinfergemmkernelsdense_bf16_gemm_warp_splitkCpAsyncWarpSplitKKernel_object_at__tensorptrbf16gmemalign32o2048409640961_tensorptrbf16gmemalign32o409640961_tensorpt_0",
+        "pct": 2.66,
+        "total_ms": 3.3034,
+        "calls": 600
+      },
+      {
+        "name": "kernel_cutlass_kernel_flashinfergemmkernelsdense_bf16_gemm_sm100_splitkSplitKDenseGemmKernel_object_at__tensorptrbf16gmemalign32oi641i64_tensorptrbf16gmemalign32oi641i64_tensorptrbf16gmem_0",
+        "pct": 2.32,
+        "total_ms": 2.8888,
+        "calls": 750
+      },
+      {
+        "name": "_fast_silu_and_mul_pdl_kernel",
+        "pct": 2.21,
+        "total_ms": 2.7468,
+        "calls": 640
+      },
+      {
+        "name": "nvjet_sm103_tst_192x8_64x8_2x1_v_bz_TNT",
+        "pct": 2.04,
+        "total_ms": 2.5379,
+        "calls": 17
+      },
+      {
+        "name": "_moe_finalize_shared_hc_combine_norm_kernel",
+        "pct": 2.04,
+        "total_ms": 2.5366,
+        "calls": 640
+      },
+      {
+        "name": "_hc_combine_apply_norm_kernel",
+        "pct": 1.86,
+        "total_ms": 2.3102,
+        "calls": 720
+      },
+      {
+        "name": "bmm_Bfloat16_Bfloat16Bfloat16_Fp32_t128x8x128u2_s5_et128x8_m128x8x16_c1x1x1_rM_BN_transOut_schPd2x1x2x3_bN_rgTma_clmp_dynB_sm100f",
+        "pct": 1.85,
+        "total_ms": 2.2938,
+        "calls": 40
+      },
+      {
+        "name": "_sparse_gqa_chunk_prefill",
+        "pct": 1.79,
+        "total_ms": 2.2243,
+        "calls": 20
+      },
+      {
+        "name": "kernel_cutlass_kernel_flashinfergemmkernelsdense_bf16_gemm_warp_splitkCpAsyncWarpSplitKKernel_object_at__tensorptrbf16gmemalign32o1024204820481_tensorptrbf16gmemalign32o204820481_tensorpt_0",
+        "pct": 1.63,
+        "total_ms": 2.0212,
+        "calls": 600
+      },
+      {
+        "name": "kernel_cutlass_kernel_flashinfergemmkernelsdense_bf16_gemm_warp_splitkCpAsyncWarpSplitKKernel_object_at__tensorptrbf16gmemalign32o20485125121_tensorptrbf16gmemalign32o5125121_tensorptrbf1_0",
+        "pct": 1.55,
+        "total_ms": 1.9213,
+        "calls": 600
+      },
+      {
+        "name": "_qsa_fused_kv_prepare",
+        "pct": 1.21,
+        "total_ms": 1.5014,
+        "calls": 150
+      },
+      {
+        "name": "void sglang::fast_topk_detail::fast_topk_kernel<512, true>(sglang::fast_topk_detail::FastTopKParams)",
+        "pct": 1.21,
+        "total_ms": 1.4991,
+        "calls": 170
+      },
+      {
+        "name": "kernel_kernel",
+        "pct": 1.2,
+        "total_ms": 1.4944,
+        "calls": 170
+      },
+      {
+        "name": "fmhaSm100fKernel_QkvBfloat16OBfloat16H256PagedKvCausalP64MultiCtasKvCgaVarSeqQ8Kv256StaticGroupedSwapsAbForGen",
+        "pct": 1.1,
+        "total_ms": 1.3668,
+        "calls": 150
+      },
+      {
+        "name": "kernel_cutlass_kernel_flashinfergemmkernelsdense_bf16_gemm_warp_splitkCpAsyncWarpSplitKKernel_object_at__tensorptrbf16gmemalign32o9216204820481_tensorptrbf16gmemalign32o204820481_tensorpt_0",
+        "pct": 1.06,
+        "total_ms": 1.3179,
+        "calls": 150
+      },
+      {
+        "name": "_fast_qkv_conv1d_pdl_kernel",
+        "pct": 0.99,
+        "total_ms": 1.2348,
+        "calls": 450
+      },
+      {
+        "name": "_shared_gate_only_kernel",
+        "pct": 0.92,
+        "total_ms": 1.1438,
+        "calls": 640
+      }
+    ]
+  }
+}
