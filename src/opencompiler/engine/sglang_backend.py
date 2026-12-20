@@ -292,5 +292,12 @@ class SGLangEngineBackend(EngineBackendAdapter):
         return probe_rows
 
     def bench_kernel(self, script_source: str) -> dict[str, Any]:
-        """Run a 1-2s isolated cold-L2 ABBA kernel micro-benchmark inside the GPU process."""
-        return self._rpc({"action": "bench_kernel", "script_source": script_source})
+        """Run an isolated cold-L2 ABBA kernel micro-benchmark in a crash-isolated GPU child process.
+
+        Isolating `bench_kernel` in its own CUDA context guarantees that an experimental
+        CUDA/PTX/DSMEM `cudaErrorIllegalAddress` or segfault NEVER poisons or restarts
+        the resident SGLang Fast Tier engine.
+        """
+        from .kernel_bench import run_isolated_kernel_bench_subprocess
+
+        return run_isolated_kernel_bench_subprocess(script_source, timeout_s=240.0)

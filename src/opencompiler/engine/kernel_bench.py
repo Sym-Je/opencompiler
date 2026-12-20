@@ -20,8 +20,12 @@ Contract for `bench_script`:
 
 from __future__ import annotations
 
+import json
 import math
 import statistics
+import subprocess
+import sys
+import tempfile
 import time
 import types
 import uuid
@@ -185,3 +189,72 @@ def run_isolated_kernel_bench(script_source: str, *, work_dir: Path | None = Non
         "l2_evict_mb": l2_mb,
         "elapsed_s": round(time.monotonic() - t0, 4),
     }
+
+
+def run_isolated_kernel_bench_subprocess(
+    script_source: str,
+    *,
+    timeout_s: float = 240.0,
+) -> dict[str, Any]:
+    """Run `run_isolated_kernel_bench` in an isolated child process so sticky CUDA errors
+    (`cudaErrorIllegalAddress`, misaligned access, SIGSEGV) cannot poison the parent SGLang engine.
+    """
+    t0 = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="oc_kbench_") as tmp:
+        td = Path(tmp)
+        script_path = td / "bench_script.py"
+        out_path = td / "result.json"
+        script_path.write_text(script_source, encoding="utf-8")
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "opencompiler.engine.kernel_bench", str(script_path), str(out_path)],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "ok": False,
+                "error": f"bench_kernel timed out after {timeout_s:.0f}s (isolated subprocess killed; Fast engine unaffected)",
+                "isolated_subprocess": True,
+                "elapsed_s": round(time.monotonic() - t0, 4),
+            }
+        if out_path.is_file():
+            try:
+                data = json.loads(out_path.read_text(encoding="utf-8"))
+                data["isolated_subprocess"] = True
+                data["elapsed_s"] = round(time.monotonic() - t0, 4)
+                return data
+            except Exception:
+                pass
+        err_tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-1800:]
+        return {
+            "ok": False,
+            "error": err_tail or f"bench_kernel child exited with code {proc.returncode}",
+            "returncode": proc.returncode,
+            "isolated_subprocess": True,
+            "elapsed_s": round(time.monotonic() - t0, 4),
+        }
+
+
+def _main() -> None:
+    if len(sys.argv) != 3:
+        raise SystemExit("Usage: python -m opencompiler.engine.kernel_bench <script.py> <out.json>")
+    script_path = Path(sys.argv[1])
+    out_path = Path(sys.argv[2])
+    try:
+        res = run_isolated_kernel_bench(script_path.read_text(encoding="utf-8"), work_dir=script_path.parent)
+    except Exception as exc:
+        import traceback
+
+        res = {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "traceback": traceback.format_exc()[-1500:],
+        }
+    out_path.write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    _main()
