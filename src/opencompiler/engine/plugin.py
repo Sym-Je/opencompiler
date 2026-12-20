@@ -172,6 +172,7 @@ def execute_rpc(scheduler: Any, payload: dict[str, Any]) -> dict[str, Any]:
 
         if action == "stop_cupti":
             import torch
+            from .cupti_critical_path import compute_critical_path_attribution
 
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
@@ -180,41 +181,66 @@ def execute_rpc(scheduler: Any, payload: dict[str, Any]) -> dict[str, Any]:
             if prof is None:
                 return {"ok": False, "action": action, "error": "No active profiler"}
             prof.__exit__(None, None, None)
-            avgs = prof.key_averages()
+
+            # Extract raw CUDA kernel [start_us, end_us] timeline for Frontier-Sweep Critical-Path attribution
             cuda_dev = getattr(torch.autograd.DeviceType, "CUDA", None)
-            cuda_rows = []
-            total_cuda_us = 0.0
-            for item in avgs:
-                dev_type = getattr(item, "device_type", None)
-                if cuda_dev is not None and dev_type is not None and dev_type != cuda_dev:
-                    continue
-                self_cuda = float(
-                    getattr(item, "self_device_time_total", getattr(item, "self_cuda_time_total", 0.0))
-                )
-                if self_cuda > 0:
-                    total_cuda_us += self_cuda
-                    cuda_rows.append((self_cuda, item.key, int(item.count)))
-            cuda_rows.sort(reverse=True)
-            top = [
-                {
-                    "name": name,
-                    "pct": round(us / max(1e-9, total_cuda_us) * 100.0, 2),
-                    "total_ms": round(us / 1000.0, 4),
-                    "calls": calls,
-                }
-                for us, name, calls in cuda_rows[:25]
-            ]
-            return {
-                "ok": True,
-                "action": action,
-                "profile": {
+            intervals: list[tuple[float, float, str]] = []
+            try:
+                for evt in prof.events():
+                    dev_type = getattr(evt, "device_type", None)
+                    if cuda_dev is not None and dev_type is not None and dev_type != cuda_dev:
+                        continue
+                    tr = getattr(evt, "time_range", None)
+                    if tr is not None and float(tr.end) > float(tr.start):
+                        intervals.append((float(tr.start), float(tr.end), str(evt.name)))
+            except Exception:
+                intervals = []
+
+            if intervals:
+                profile = compute_critical_path_attribution(intervals, top_k=25)
+            else:
+                avgs = prof.key_averages()
+                cuda_rows = []
+                total_cuda_us = 0.0
+                for item in avgs:
+                    dev_type = getattr(item, "device_type", None)
+                    if cuda_dev is not None and dev_type is not None and dev_type != cuda_dev:
+                        continue
+                    self_cuda = float(
+                        getattr(item, "self_device_time_total", getattr(item, "self_cuda_time_total", 0.0))
+                    )
+                    if self_cuda > 0:
+                        total_cuda_us += self_cuda
+                        cuda_rows.append((self_cuda, item.key, int(item.count)))
+                cuda_rows.sort(reverse=True)
+                top = [
+                    {
+                        "name": name,
+                        "pct": round(us / max(1e-9, total_cuda_us) * 100.0, 2),
+                        "total_ms": round(us / 1000.0, 4),
+                        "calls": calls,
+                    }
+                    for us, name, calls in cuda_rows[:25]
+                ]
+                profile = {
                     "kind": "cupti_top_kernels_v1",
                     "scored": False,
                     "total_cuda_ms": round(total_cuda_us / 1000.0, 3),
                     "kernels": top,
-                },
+                }
+            return {
+                "ok": True,
+                "action": action,
+                "profile": profile,
                 "elapsed_s": round(time.monotonic() - t0, 4),
             }
+
+        if action == "bench_kernel":
+            from .kernel_bench import run_isolated_kernel_bench
+
+            res = run_isolated_kernel_bench(str(payload["script_source"]))
+            res["action"] = action
+            return res
 
         if action == "direct_swap":
             bundle_dir = Path(payload["bundle_dir"])

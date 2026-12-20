@@ -264,6 +264,23 @@ class CompilerTools:
             res["scored"] = False
             return res
 
+        if name == "bench_kernel":
+            tier = args.get("tier", "fast")
+            if tier != "fast":
+                raise ValueError("bench_kernel runs exclusively on 'fast' tier to keep 'slow' isolated")
+            script_path = _inside(self.workspace, args["script_path"])
+            if not script_path.is_file():
+                raise FileNotFoundError(f"Kernel benchmark script not found: {script_path}")
+            src = script_path.read_text(encoding="utf-8")
+            if len(src) > 256_000:
+                raise ValueError("Kernel benchmark script exceeds 256 KB limit")
+            res = self.clients["fast"].submit(
+                {"action": "bench_kernel", "script_source": src, "worker": self.worker}
+            )
+            res["tier"] = "fast"
+            res["scored"] = False
+            return res
+
         if name == "experiment_result":
             tier = args.get("tier", "fast")
             if tier not in self.clients:
@@ -326,13 +343,25 @@ def tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "profile_candidate",
-            "description": "Run an unscored CUPTI kernel breakdown on real inputs (omit candidate_id to profile stock baseline).",
+            "description": "Run an unscored Frontier-Sweep Critical-Path CUPTI breakdown on real inputs (use tier='fast'; reports critical_adds_ms, hidden_pct, and gap_before_ms).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "candidate_id": {"type": "string"},
                     "tier": {"type": "string", "enum": ["fast", "slow"]},
                 },
+            },
+        },
+        {
+            "name": "bench_kernel",
+            "description": "Run a ~1-2s isolated cold-L2 ABBA micro-benchmark + PyTorch reference accuracy check for a single CUDA/CuTeDSL/Triton kernel on 'fast' GPU without reloading the model. Script must define `def build_benchmark(context):` returning `{ref_fn, cand_fn, ...}`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "script_path": {"type": "string", "description": "Relative path inside workspace to Python kernel benchmark script"},
+                    "tier": {"type": "string", "enum": ["fast"]},
+                },
+                "required": ["script_path"],
             },
         },
         {

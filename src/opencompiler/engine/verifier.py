@@ -213,3 +213,85 @@ def verify_hidden_state_panel(
         "max_rel_l2": round(worst_rel_l2, 6),
         "thresholds": {"min_cosine": min_cosine, "max_rel_l2": max_rel_l2},
     }
+
+
+def verify_multistep_decode(
+    ref_probe: Sequence[dict[str, Any]],
+    cand_probe: Sequence[dict[str, Any]],
+    *,
+    min_step1_top1: float = 0.875,
+    min_step1_cosine: float = 0.95,
+    max_step1_js: float = 0.06,
+    min_token_match_rate: float = 0.75,
+) -> dict[str, Any]:
+    """Verify multi-step bs=N decode outputs running inside the live Decode CUDA Graph!
+
+    Directly exercises decode-only kernels (m<=8 custom MMA/PDL/GDN recurrent state updates)
+    that max_new_tokens=1 prefill probes never touch.
+    """
+    if len(ref_probe) != len(cand_probe) or not ref_probe:
+        return {"passed": False, "error": "Empty or mismatched multi-step decode probes", "cases": 0}
+
+    total_tokens = 0
+    matched_tokens = 0
+    prefix_lens: list[int] = []
+    step1_ref_maps: list[dict[str, float]] = []
+    step1_cand_maps: list[dict[str, float]] = []
+
+    for r_row, c_row in zip(ref_probe, cand_probe):
+        r_ids = list(r_row.get("output_ids") or [])
+        c_ids = list(c_row.get("output_ids") or [])
+        steps = min(len(r_ids), len(c_ids))
+        total_tokens += steps
+        pref = 0
+        still_matching = True
+        for i in range(steps):
+            eq = int(r_ids[i]) == int(c_ids[i])
+            if eq:
+                matched_tokens += 1
+                if still_matching:
+                    pref += 1
+            else:
+                still_matching = False
+        prefix_lens.append(pref)
+
+        # Step 1 (index 1) is the first pure Decode CUDA Graph step after prefill step 0!
+        r_steps = r_row.get("step_top_logprobs") or []
+        c_steps = c_row.get("step_top_logprobs") or []
+        if len(r_steps) >= 2 and len(c_steps) >= 2 and isinstance(r_steps[1], dict) and isinstance(c_steps[1], dict):
+            # Only compare step-1 distribution directly on prompts where step-0 token matched
+            if steps >= 1 and int(r_ids[0]) == int(c_ids[0]):
+                step1_ref_maps.append(r_steps[1])
+                step1_cand_maps.append(c_steps[1])
+
+    token_match_rate = round(matched_tokens / max(1, total_tokens), 4)
+    avg_prefix = round(sum(prefix_lens) / max(1, len(prefix_lens)), 2)
+
+    if step1_ref_maps:
+        step1_check = verify_logits_panel(
+            step1_ref_maps,
+            step1_cand_maps,
+            min_cosine=min_step1_cosine,
+            max_abs_diff=3.0,
+            max_js_div=max_step1_js,
+            min_top1_agreement=min_step1_top1,
+        )
+    else:
+        step1_check = {"passed": False, "error": "No step-0 matched prompts for step-1 decode check"}
+
+    passed = bool(step1_check.get("passed") and token_match_rate >= min_token_match_rate)
+    return {
+        "passed": passed,
+        "cases": len(ref_probe),
+        "total_tokens": total_tokens,
+        "matched_tokens": matched_tokens,
+        "token_match_rate": token_match_rate,
+        "avg_exact_prefix_len": avg_prefix,
+        "step1_decode_check": step1_check,
+        "thresholds": {
+            "min_step1_top1": min_step1_top1,
+            "min_step1_cosine": min_step1_cosine,
+            "max_step1_js": max_step1_js,
+            "min_token_match_rate": min_token_match_rate,
+        },
+    }

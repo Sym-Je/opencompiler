@@ -258,3 +258,39 @@ class SGLangEngineBackend(EngineBackendAdapter):
         if not stop_res.get("ok"):
             raise RuntimeError(f"stop_cupti failed: {stop_res}")
         return stop_res["profile"]
+
+    def collect_multistep_decode_probe(
+        self, prompts: list[str], *, steps: int = 8
+    ) -> list[dict[str, Any]]:
+        """Run full-batch greedy multi-step decode inside the live Decode CUDA Graph."""
+        sampling_params: dict[str, Any] = {
+            "temperature": 0.0,
+            "max_new_tokens": int(steps),
+            "ignore_eos": True,
+        }
+        outputs = self.engine.generate(
+            prompts,
+            sampling_params=sampling_params,
+            return_logprob=True,
+            top_logprobs_num=5,
+        )
+        probe_rows: list[dict[str, Any]] = []
+        if isinstance(outputs, list):
+            for row in outputs:
+                meta = row.get("meta_info") or {}
+                out_ids = list(row.get("output_ids") or [])[:steps]
+                top_lp = meta.get("output_top_logprobs") or []
+                step_maps: list[dict[str, float]] = []
+                for step_top in top_lp[:steps]:
+                    m: dict[str, float] = {}
+                    if isinstance(step_top, list):
+                        for item in step_top:
+                            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                                m[str(int(item[1]))] = float(item[0])
+                    step_maps.append(m)
+                probe_rows.append({"output_ids": [int(x) for x in out_ids], "step_top_logprobs": step_maps})
+        return probe_rows
+
+    def bench_kernel(self, script_source: str) -> dict[str, Any]:
+        """Run a 1-2s isolated cold-L2 ABBA kernel micro-benchmark inside the GPU process."""
+        return self._rpc({"action": "bench_kernel", "script_source": script_source})

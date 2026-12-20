@@ -103,9 +103,18 @@ def direct_swap_candidate(
     prep = slot.prepare(bundle_dir, expected_digest=actual_digest)
     slot.commit(prep["candidate_id"], cand_digest=actual_digest)
 
-    # 4. Single CUDA graph recapture
+    # 4. Single CUDA graph recapture + 0-host-node topology audit
     graph_stats = recapture_decode_graphs(slot.runner, bs_ladder=bs_ladder)
     slot.graph_epoch += 1
+
+    from .graph_audit import audit_runner_decode_graphs
+
+    graph_audit = audit_runner_decode_graphs(slot.runner)
+    if not graph_audit.get("ok", True):
+        raise RuntimeError(
+            f"CUDA_GRAPH_HOST_NODE_VIOLATION: captured decode graph contains "
+            f"{graph_audit.get('total_host_nodes')} host nodes"
+        )
 
     # 5. Verify weights and KV pool addresses are completely unchanged
     mem = slot.contract.verify()
@@ -115,6 +124,7 @@ def direct_swap_candidate(
         "manifest_digest": actual_digest,
         "preserve_kv_cache": preserve_kv_cache,
         "graph_stats": graph_stats,
+        "graph_audit": graph_audit,
         "memory_contract": mem,
         "elapsed_s": round(time.monotonic() - t0, 4),
     }

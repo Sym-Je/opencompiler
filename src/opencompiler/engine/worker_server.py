@@ -29,7 +29,12 @@ from typing import Any, Callable
 from .artifacts import atomic_json, checked_id
 from .gpu_timing import compute_paired_aba_ratio
 from .queue_transport import FileQueueTransport, TierRegistry
-from .verifier import verify_hidden_state_panel, verify_kv_preservation, verify_logits_panel
+from .verifier import (
+    verify_hidden_state_panel,
+    verify_kv_preservation,
+    verify_logits_panel,
+    verify_multistep_decode,
+)
 
 
 class EngineBackendAdapter:
@@ -52,6 +57,14 @@ class EngineBackendAdapter:
 
     def flush_cache(self) -> None:
         return None
+
+    def collect_multistep_decode_probe(self, prompts: list[str], *, steps: int = 8) -> list[dict[str, Any]]:
+        return []
+
+    def bench_kernel(self, script_source: str) -> dict[str, Any]:
+        from .kernel_bench import run_isolated_kernel_bench
+
+        return run_isolated_kernel_bench(script_source)
 
     def run_workload_sample(self, prompts: list[str], *, max_new_tokens: int = 32, collect_logits: bool = False) -> dict[str, Any]:
         raise NotImplementedError
@@ -157,6 +170,9 @@ class PersistentTierWorker:
         self._stop = threading.Event()
         self._warmed_up = False
         self._anchor_baseline_ms: float | None = None
+        # Isolate CUPTI profiling to Fast Tier by default so Slow Tier's CUDA context
+        # remains 100% uncontaminated for pure timing!
+        self._cupti_contaminated = False
         self._job_durations: list[float] = []
         self._httpd: socketserver.TCPServer | None = None
 
@@ -245,8 +261,34 @@ class PersistentTierWorker:
         t0 = time.monotonic()
         with self._lock:
             try:
+                if action == "bench_kernel":
+                    script_src = str(payload["script_source"])
+                    res = self.backend.bench_kernel(script_src)
+                    ok = bool(res.get("ok"))
+                    return ok, {
+                        "action": action,
+                        "tier": self.tier,
+                        "scored": False,
+                        **res,
+                        "elapsed_s": round(time.monotonic() - t0, 4),
+                    }
+
                 if action == "profile_cupti":
+                    # Enforce measurement-plane vs profiling-plane isolation on Slow Tier
+                    if self.tier == "slow" and not bool(payload.get("allow_slow_cupti", False)):
+                        return False, {
+                            "action": action,
+                            "tier": self.tier,
+                            "scored": False,
+                            "error": (
+                                "CUPTI_ISOLATION_POLICY: Slow Tier keeps a pure uncontaminated CUDA context "
+                                "for high-fidelity timing. Run `profile_candidate` with `tier='fast'` instead "
+                                "(Fast 12L Top-10 critical-path shares match Slow 40L within <1%)."
+                            ),
+                            "elapsed_s": round(time.monotonic() - t0, 4),
+                        }
                     self._ensure_engine_warmed_up()
+                    self._cupti_contaminated = True
                     bundle_dir = payload.get("bundle_dir")
                     if bundle_dir:
                         self.backend.direct_swap(Path(bundle_dir), payload.get("manifest_digest"))
@@ -302,12 +344,22 @@ class PersistentTierWorker:
                         "contaminated": abs(anchor_drift_pct) > 15.0,
                     }
                     ref_cold, ref_cached, ref_h_cold, ref_h_cached = self._collect_cold_and_cached_logits()
+                    ref_decode8 = (
+                        self.backend.collect_multistep_decode_probe(self.prompts, steps=8)
+                        if self.tier == "slow"
+                        else []
+                    )
 
                     # 2. Hot-reload candidate
                     swap_info = self.backend.direct_swap(bundle_dir, manifest_digest)
                     try:
                         cand_ms, _, cand_meta = self._measure_arm(collect_logits=False)
                         cand_cold, cand_cached, cand_h_cold, cand_h_cached = self._collect_cold_and_cached_logits()
+                        cand_decode8 = (
+                            self.backend.collect_multistep_decode_probe(self.prompts, steps=8)
+                            if self.tier == "slow"
+                            else []
+                        )
                     finally:
                         restore_info = self.backend.restore_baseline()
 
@@ -325,6 +377,13 @@ class PersistentTierWorker:
                         )
                     else:
                         kv_gate = {"passed": True}
+
+                    # Multi-step Decode CUDA Graph gate on Slow Tier: exercises m<=8 decode-only
+                    # custom kernels and recurrent GDN/KV state updates!
+                    if self.tier == "slow" and ref_decode8 and cand_decode8:
+                        decode_gate = verify_multistep_decode(ref_decode8, cand_decode8)
+                        kv_gate["multistep_decode_check"] = decode_gate
+                        kv_gate["passed"] = bool(kv_gate["passed"] and decode_gate["passed"])
 
                     # Fast Tier Layer-11 hidden-state gate catches perm_idx/PDL bugs in 14s
                     # even when truncated-layer lm_head logits are high-entropy!
@@ -353,6 +412,7 @@ class PersistentTierWorker:
                         "paired_aba": aba,
                         "kv_verification": kv_gate,
                         "baseline_anchor": baseline_anchor,
+                        "cupti_contaminated": self._cupti_contaminated,
                         "diagnostics": {"baseline": b0_meta, "candidate": cand_meta},
                         "speedup": aba["speedup"] if passed else None,
                         "valid": passed,

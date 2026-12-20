@@ -12,7 +12,9 @@ from types import SimpleNamespace
 from typing import Any
 
 from .artifacts import manifest_digest, read_bundle
+from .jit_cas import compile_cuda_cas
 from .patches import CandidatePatches
+from .scratch_arena import StaticScratchArena
 
 
 class MemoryContract:
@@ -141,6 +143,7 @@ class CandidateSlot:
         self.graph_replay_count = 0
         self.forward_modes: dict[str, dict[str, int]] = {}
         self.patches = CandidatePatches()
+        self.scratch_arena = StaticScratchArena(device=getattr(runner, "device", None))
         self.contract = MemoryContract(self.model, self.runner)
 
     def prepare(self, bundle_dir: Path, expected_digest: str | None = None) -> dict[str, Any]:
@@ -174,6 +177,8 @@ class CandidateSlot:
                 rank=self.rank,
                 replace_at_commit=self.patches.add,
                 replace_dict_item=self.patches.add_dict_item,
+                scratch_arena=self.scratch_arena,
+                compile_cuda=compile_cuda_cas,
                 bundle_dir=bundle_dir,
             )
             handle = build_fn(ctx)
@@ -204,6 +209,7 @@ class CandidateSlot:
 
     def bind_baseline(self) -> None:
         self.patches.restore()
+        self.scratch_arena.reset_cursor()
         self.model.forward = self.baseline
         self.candidate_id = "baseline"
         self.candidate_digest = "baseline"

@@ -338,6 +338,118 @@ class TestOpenCompilerCore(unittest.TestCase):
             sr = b.read(limit=10, query="gdc_wait")
             self.assertEqual(len(sr["messages"]), 1)
 
+    def test_critical_path_cupti_frontier_sweep(self) -> None:
+        from opencompiler.engine.cupti_critical_path import compute_critical_path_attribution
+
+        # Timeline:
+        # [0, 50] moe_gemm (critical: 50us)
+        # [10, 30] shared_expert on alt_stream (100% hidden inside moe_gemm -> adds=0, hidden=20us!)
+        # [55, 70] hc_combine (5us gap before it, 15us critical adds)
+        rep = compute_critical_path_attribution(
+            [
+                (0.0, 50.0, "moe_gemm"),
+                (10.0, 30.0, "shared_expert"),
+                (55.0, 70.0, "hc_combine"),
+            ]
+        )
+        self.assertEqual(rep["invariant_err_us"], 0.0)
+        self.assertAlmostEqual(rep["total_span_ms"], 0.07, places=4)
+        self.assertAlmostEqual(rep["total_gap_ms"], 0.005, places=4)
+        by_name = {k["name"]: k for k in rep["kernels"]}
+        self.assertEqual(by_name["moe_gemm"]["critical_adds_ms"], 0.05)
+        self.assertEqual(by_name["shared_expert"]["critical_adds_ms"], 0.0)
+        self.assertEqual(by_name["shared_expert"]["hidden_pct"], 100.0)
+        self.assertEqual(by_name["hc_combine"]["gap_before_ms"], 0.005)
+
+    def test_ptxas_audit_and_scratch_arena(self) -> None:
+        from opencompiler.engine.jit_cas import audit_ptxas_log
+        from opencompiler.engine.scratch_arena import StaticScratchArena
+
+        good_log = (
+            "ptxas info    : Compiling entry function '_Z9my_kernelv' for 'sm_103a'\n"
+            "ptxas info    : Function properties for _Z9my_kernelv\n"
+            "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"
+            "ptxas info    : Used 48 registers, 1024 bytes smem\n"
+        )
+        rep_ok = audit_ptxas_log(good_log, expected_arch="sm_103a")
+        self.assertTrue(rep_ok["ok"])
+        self.assertEqual(rep_ok["max_registers"], 48)
+
+        bad_log = (
+            "ptxas info    : Compiling entry function '_Z10bad_kernelv' for 'sm_103a'\n"
+            "    64 bytes stack frame, 32 bytes spill stores, 32 bytes spill loads\n"
+            "ptxas info    : Used 128 registers\n"
+        )
+        rep_bad = audit_ptxas_log(bad_log, expected_arch="sm_103a")
+        self.assertFalse(rep_bad["ok"])
+        self.assertEqual(rep_bad["total_spill_bytes"], 128)
+
+        # StaticScratchArena check (works with torch on CPU too if installed; skip if torch absent)
+        try:
+            import torch
+        except ImportError:
+            torch = None
+        if torch is not None:
+            arena = StaticScratchArena(device="cpu", capacity_bytes=1024 * 1024)
+            v1 = arena.alloc_view("act", (8, 512), torch.float32)
+            v1_again = arena.alloc_view("act", (8, 512), torch.float32)
+            self.assertEqual(v1.data_ptr(), v1_again.data_ptr())
+            v2 = arena.alloc_view("gate", (8,), torch.float32)
+            self.assertEqual(arena.allocation_table()["gate"]["offset_bytes"] % 256, 0)
+            arena.reset_cursor()
+            self.assertEqual(arena.used_bytes, 0)
+
+    def test_multistep_decode_verifier_and_slow_cupti_isolation(self) -> None:
+        from opencompiler.engine.verifier import verify_multistep_decode
+
+        ref = [
+            {"output_ids": [10, 20, 30, 40], "step_top_logprobs": [{"10": -0.1, "11": -2.5}, {"20": -0.2, "21": -2.0}]},
+            {"output_ids": [11, 22, 33, 44], "step_top_logprobs": [{"11": -0.1, "12": -2.5}, {"22": -0.2, "23": -2.0}]},
+        ]
+        # Identical passes
+        self.assertTrue(verify_multistep_decode(ref, ref)["passed"])
+        # Decode-only step-1 bug (step 0 prefill matched 100%, step 1..3 diverged!) MUST FAIL!
+        bad_decode = [
+            {"output_ids": [10, 99, 98, 97], "step_top_logprobs": [{"10": -0.1, "11": -2.5}, {"99": -0.1, "20": -5.0}]},
+            {"output_ids": [11, 88, 87, 86], "step_top_logprobs": [{"11": -0.1, "12": -2.5}, {"88": -0.1, "22": -5.0}]},
+        ]
+        res_bad = verify_multistep_decode(ref, bad_decode)
+        self.assertFalse(res_bad["passed"])
+        self.assertEqual(res_bad["token_match_rate"], 0.25)
+
+        # Slow Tier blocks CUPTI profiling by default to prevent CUDA context contamination
+        with tempfile.TemporaryDirectory() as td:
+            slow_w = PersistentTierWorker(Path(td), "slow", MockEngineBackend("slow"), ["p1", "p2"])
+            ok, out = slow_w.execute_job({"action": "profile_cupti"})
+            self.assertFalse(ok)
+            self.assertIn("CUPTI_ISOLATION_POLICY", out["error"])
+
+    def test_isolated_kernel_bench_cpu(self) -> None:
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest("torch not installed on CPU host")
+        from opencompiler.engine.kernel_bench import run_isolated_kernel_bench
+
+        good_script = (
+            "import torch\n"
+            "def build_benchmark(ctx):\n"
+            "    x = torch.randn(16, 64, device=ctx.device)\n"
+            "    return {'ref_fn': lambda: x * 2.0 + 1.0, 'cand_fn': lambda: x.mul(2.0).add(1.0), 'iters': 6, 'l2_evict_mb': 0}\n"
+        )
+        res = run_isolated_kernel_bench(good_script)
+        self.assertTrue(res["ok"])
+        self.assertGreater(res["speedup"], 0.0)
+
+        bad_script = (
+            "import torch\n"
+            "def build_benchmark(ctx):\n"
+            "    x = torch.randn(16, 64, device=ctx.device)\n"
+            "    return {'ref_fn': lambda: x * 2.0, 'cand_fn': lambda: -x * 2.0, 'iters': 4, 'l2_evict_mb': 0}\n"
+        )
+        res_bad = run_isolated_kernel_bench(bad_script)
+        self.assertFalse(res_bad["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()
