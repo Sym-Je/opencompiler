@@ -1,22 +1,22 @@
 {
   "target": "Qwen4-35B-A3B",
   "model_path": "/gpfs/share_weaver-data/models/Qwen/Qwen4-35B-A3B",
-  "hardware": "4xB300 SM103 (2xB300 Fast Tier + 2xB300 Slow Tier)",
+  "hardware": "2xB300 SXM6 AC (1xB300 Fast Tier + 1xB300 Slow Tier, 267.69GB HBM3e/GPU)",
   "image": "harbor.local.clusters/bp/sglang-k31@sha256:8429941c1637606ae18536fd865657514222219bc53af628b540f3028b994c49",
   "tiers": ["fast", "slow"],
   "fast_tier": {
-    "gpus": 2,
-    "tp_size": 2,
+    "gpus": 1,
+    "tp_size": 1,
     "ep_size": 1,
     "fast_layers": 12,
-    "mem_fraction_static": 0.78
+    "mem_fraction_static": 0.80
   },
   "slow_tier": {
-    "gpus": 2,
-    "tp_size": 2,
+    "gpus": 1,
+    "tp_size": 1,
     "ep_size": 1,
     "fast_layers": 40,
-    "mem_fraction_static": 0.78
+    "mem_fraction_static": 0.80
   },
   "agent": {
     "harness": "antigravity",

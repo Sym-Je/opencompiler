@@ -36,11 +36,11 @@ class HardwareSpec:
     domain_chips: int = 8
 
 
-# B300 (Blackwell Ultra SM103) default theoretical anchor — to be calibrated with real microbenchmarks
+# B300 SXM6 AC (SM103) — HBM capacity verified by Stage 0 probe (267.69 GiB)
 B300_THEORETICAL_SPEC = HardwareSpec(
-    name="NVIDIA-B300-SXM",
+    name="NVIDIA-B300-SXM6-AC",
     source_level="theoretical",
-    hbm_capacity_gb=288.0,
+    hbm_capacity_gb=267.69,
     hbm_bw_gb_s=8000.0,
     bf16_tflops=2250.0,
     fp8_tflops=4500.0,
