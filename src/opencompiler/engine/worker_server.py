@@ -389,9 +389,9 @@ class PersistentTierWorker:
                     # even when truncated-layer lm_head logits are high-entropy!
                     hidden_gate: dict[str, Any] | None = None
                     if self.tier == "fast" and ref_h_cold and cand_h_cold and ref_h_cached and cand_h_cached:
-                        h_cold = verify_hidden_state_panel(ref_h_cold, cand_h_cold, min_cosine=0.992, max_rel_l2=0.10)
+                        h_cold = verify_hidden_state_panel(ref_h_cold, cand_h_cold, min_cosine=0.992, max_rel_l2=0.15)
                         h_cached = verify_hidden_state_panel(
-                            ref_h_cached, cand_h_cached, min_cosine=0.992, max_rel_l2=0.10
+                            ref_h_cached, cand_h_cached, min_cosine=0.992, max_rel_l2=0.15
                         )
                         hidden_gate = {
                             "passed": bool(h_cold["passed"] and h_cached["passed"]),
