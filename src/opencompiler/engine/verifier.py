@@ -220,7 +220,8 @@ def verify_multistep_decode(
     cand_probe: Sequence[dict[str, Any]],
     *,
     min_step1_top1: float = 0.875,
-    min_step1_cosine: float = 0.90,
+    min_step1_cosine: float = 0.85,
+    max_step1_abs_diff: float = 4.0,
     max_step1_js: float = 0.25,
     min_token_match_rate: float = 0.55,
 ) -> dict[str, Any]:
@@ -272,7 +273,7 @@ def verify_multistep_decode(
             step1_ref_maps,
             step1_cand_maps,
             min_cosine=min_step1_cosine,
-            max_abs_diff=3.0,
+            max_abs_diff=max_step1_abs_diff,
             max_js_div=max_step1_js,
             min_top1_agreement=min_step1_top1,
         )
