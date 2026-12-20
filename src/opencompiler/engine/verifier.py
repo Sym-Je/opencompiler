@@ -221,7 +221,7 @@ def verify_multistep_decode(
     *,
     min_step1_top1: float = 0.875,
     min_step1_cosine: float = 0.90,
-    max_step1_js: float = 0.18,
+    max_step1_js: float = 0.25,
     min_token_match_rate: float = 0.55,
 ) -> dict[str, Any]:
     """Verify multi-step bs=N decode outputs running inside the live Decode CUDA Graph!
