@@ -32,7 +32,7 @@ High-Throughput Workflow:
 - Invoke OpenCompiler tools via MCP (if registered) or directly via shell:
   `python3 -m opencompiler.harness.cli <tool_name> '<json_args>'`
   Available tools: `protocol_status`, `profile_candidate`, `publish_candidate`, `checkout_candidate`, `submit_candidate`, `experiment_result`, `board_post`, `board_read`.
-- Start with `protocol_status`, `board_read`, and an unscored `profile_candidate` (`{"tier":"fast"}`) to see real GPU kernel hotspots and peer discoveries.
+- Start with `protocol_status`, `board_read`, and an unscored `profile_candidate` (`{{"tier":"fast"}}`) to see real GPU kernel hotspots and peer discoveries.
 - Use `fast` tier (truncated layers, ~15s) to iterate rapidly and weed out crashes/slow kernels; promote promising wins to `slow` tier (full model, high-fidelity).
 - Submit asynchronously and keep working while a job runs (check queue depths via `protocol_status` to avoid bottlenecks).
 - Post concise findings (what worked, exact speedup, what failed and why) to `board_post` frequently; use `checkout_candidate` to combine compatible wins from peers and re-measure.
