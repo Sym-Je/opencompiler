@@ -24,20 +24,33 @@ def normalize_capture_bs(bs_list: list[int] | tuple[int, ...] | None, max_bs: in
 
 
 def recapture_decode_graphs(runner: Any, *, bs_ladder: list[int] | None = None) -> dict[str, Any]:
-    """Drop and recapture SGLang decode CUDA graphs without restarting workers or freeing weights/KV."""
+    """Drop and recapture SGLang decode CUDA graphs cleanly without restarting workers or freeing weights/KV."""
     t0 = time.monotonic()
     import torch
 
     if torch.cuda.is_available():
         torch.cuda.synchronize()
 
+    eager_runner = getattr(runner, "eager_runner", None)
     dropped = False
-    if getattr(runner, "decode_cuda_graph_runner", None) is not None:
-        runner.decode_cuda_graph_runner = None
-        dropped = True
-    if getattr(runner, "graph_runner", None) is not None:
-        runner.graph_runner = None
-        dropped = True
+    for runner_attr in ("decode_cuda_graph_runner", "graph_runner", "prefill_cuda_graph_runner"):
+        gr = getattr(runner, runner_attr, None)
+        if gr is not None and gr is not eager_runner:
+            backend = getattr(gr, "backend", None)
+            if backend is not None and callable(getattr(backend, "cleanup", None)):
+                backend.cleanup()
+            setattr(runner, runner_attr, eager_runner if runner_attr == "prefill_cuda_graph_runner" else None)
+            dropped = True
+
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    try:
+        from sglang.srt.model_executor.runner_utils.pool import set_global_graph_memory_pool
+
+        set_global_graph_memory_pool(None)
+    except Exception:
+        pass
+
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -50,7 +63,7 @@ def recapture_decode_graphs(runner: Any, *, bs_ladder: list[int] | None = None) 
                 setattr(runner.server_args, field, normalize_capture_bs(bs_ladder))
 
     captured = False
-    for method_name in ("recapture_decode_cuda_graph", "init_decode_cuda_graph", "init_cuda_graphs", "capture_cuda_graph"):
+    for method_name in ("init_decode_cuda_graph", "recapture_decode_cuda_graph", "init_cuda_graphs", "capture_cuda_graph"):
         fn = getattr(runner, method_name, None)
         if callable(fn):
             fn()

@@ -92,10 +92,10 @@ def execute_rpc(scheduler: Any, payload: dict[str, Any]) -> dict[str, Any]:
                     prev.__exit__(None, None, None)
                 except Exception:
                     pass
-            acts = [torch.profiler.ProfilerActivity.CPU]
-            if torch.cuda.is_available():
-                acts.append(torch.profiler.ProfilerActivity.CUDA)
-            prof = torch.profiler.profile(activities=acts, record_shapes=False)
+            acts = [torch.profiler.ProfilerActivity.CUDA] if torch.cuda.is_available() else [
+                torch.profiler.ProfilerActivity.CPU
+            ]
+            prof = torch.profiler.profile(activities=acts, record_shapes=False, with_stack=False)
             prof.__enter__()
             scheduler._opencompiler_profiler = prof
             return {"ok": True, "action": action, "elapsed_s": round(time.monotonic() - t0, 4)}
@@ -111,9 +111,13 @@ def execute_rpc(scheduler: Any, payload: dict[str, Any]) -> dict[str, Any]:
                 return {"ok": False, "action": action, "error": "No active profiler"}
             prof.__exit__(None, None, None)
             avgs = prof.key_averages()
+            cuda_dev = getattr(torch.autograd.DeviceType, "CUDA", None)
             cuda_rows = []
             total_cuda_us = 0.0
             for item in avgs:
+                dev_type = getattr(item, "device_type", None)
+                if cuda_dev is not None and dev_type is not None and dev_type != cuda_dev:
+                    continue
                 self_cuda = float(
                     getattr(item, "self_device_time_total", getattr(item, "self_cuda_time_total", 0.0))
                 )

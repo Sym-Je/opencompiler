@@ -38,15 +38,30 @@ class MemoryContract:
             )
         return tuple(out)
 
+    _STABLE_KV_ATTRS = (
+        "k_buffer",
+        "v_buffer",
+        "kv_buffer",
+        "k_cache",
+        "v_cache",
+        "req_to_token",
+        "conv_state",
+        "ssm_state",
+        "_raw",
+    )
+
     def _kv_pool_fingerprint(self) -> tuple[tuple[str, int, tuple[int, ...]], ...]:
         if self.runner is None:
             return ()
-        out = []
+        out: list[tuple[str, int, tuple[int, ...]]] = []
         for attr in ("token_to_kv_pool", "req_to_token_pool"):
             pool = getattr(self.runner, attr, None)
             if pool is None:
                 continue
-            for key, val in vars(pool).items():
+            for key in self._STABLE_KV_ATTRS:
+                val = getattr(pool, key, None)
+                if val is None:
+                    continue
                 if hasattr(val, "data_ptr") and hasattr(val, "shape"):
                     out.append((f"{attr}.{key}", int(val.data_ptr()), tuple(int(x) for x in val.shape)))
                 elif isinstance(val, (list, tuple)):
@@ -55,7 +70,30 @@ class MemoryContract:
                             out.append(
                                 (f"{attr}.{key}[{idx}]", int(item.data_ptr()), tuple(int(x) for x in item.shape))
                             )
-        return tuple(sorted(out))
+            # Also inspect nested mamba/hybrid pools if present on token_to_kv_pool
+            for sub_attr in ("full_kv_pool", "mamba_pool", "linear_pool"):
+                sub = getattr(pool, sub_attr, None)
+                if sub is None:
+                    continue
+                for key in self._STABLE_KV_ATTRS:
+                    val = getattr(sub, key, None)
+                    if val is None:
+                        continue
+                    if hasattr(val, "data_ptr") and hasattr(val, "shape"):
+                        out.append(
+                            (f"{attr}.{sub_attr}.{key}", int(val.data_ptr()), tuple(int(x) for x in val.shape))
+                        )
+                    elif isinstance(val, (list, tuple)):
+                        for idx, item in enumerate(val):
+                            if hasattr(item, "data_ptr") and hasattr(item, "shape"):
+                                out.append(
+                                    (
+                                        f"{attr}.{sub_attr}.{key}[{idx}]",
+                                        int(item.data_ptr()),
+                                        tuple(int(x) for x in item.shape),
+                                    )
+                                )
+        return tuple(sorted(set(out)))
 
     def verify(self) -> dict[str, Any]:
         cur_w = self._weight_fingerprint()
@@ -63,9 +101,19 @@ class MemoryContract:
         weights_ok = cur_w == self.weights_fp
         kv_ok = cur_kv == self.kv_fp
         if not weights_ok:
-            raise RuntimeError("WEIGHT_IDENTITY_CHANGED: resident weights mutated; retire engine")
+            old_map = {x[0]: x[1:] for x in self.weights_fp}
+            new_map = {x[0]: x[1:] for x in cur_w}
+            changed = [k for k in sorted(set(old_map) | set(new_map)) if old_map.get(k) != new_map.get(k)][:8]
+            raise RuntimeError(
+                f"WEIGHT_IDENTITY_CHANGED: resident weights mutated ({changed}); retire engine"
+            )
         if not kv_ok:
-            raise RuntimeError("KV_POOL_IDENTITY_CHANGED: KV pool pointers mutated; retire engine")
+            old_map = {x[0]: x[1:] for x in self.kv_fp}
+            new_map = {x[0]: x[1:] for x in cur_kv}
+            changed = [k for k in sorted(set(old_map) | set(new_map)) if old_map.get(k) != new_map.get(k)][:8]
+            raise RuntimeError(
+                f"KV_POOL_IDENTITY_CHANGED: KV pool pointers mutated ({changed}); retire engine"
+            )
         return {
             "weights_ok": weights_ok,
             "kv_pool_ok": kv_ok,

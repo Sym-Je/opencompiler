@@ -67,12 +67,14 @@ class SGLangEngineBackend(EngineBackendAdapter):
             "trust_remote_code": True,
             "mem_fraction_static": mem_fraction_static,
             "cuda_graph_bs_decode": self.bs_ladder,
+            # Disable prefill CUDA graphs on persistent hot-reload tiers so prefill always
+            # executes the live candidate forward and never collides with decode graph pool teardown.
+            "disable_prefill_cuda_graph": True,
         }
         if self.ep_size > 1:
             engine_kwargs["ep_size"] = self.ep_size
 
         if tier == "fast":
-            engine_kwargs["disable_prefill_cuda_graph"] = True
             cfg = json.loads((Path(self.model_path) / "config.json").read_text(encoding="utf-8"))
             tc = cfg.get("text_config", cfg)
             total_layers = int(tc["num_hidden_layers"])
@@ -145,6 +147,11 @@ class SGLangEngineBackend(EngineBackendAdapter):
     def timing_snapshot(self) -> dict[str, Any]:
         return self._rpc({"action": "status"})
 
+    def flush_cache(self) -> None:
+        fn = getattr(self.engine, "flush_cache", None)
+        if callable(fn):
+            fn()
+
     def run_workload_sample(
         self,
         prompts: list[str],
@@ -169,6 +176,7 @@ class SGLangEngineBackend(EngineBackendAdapter):
         snap = self.timing_snapshot()
         timing = snap.get("timing") or {}
         buckets = timing.get("buckets") or {}
+        slot_info = snap.get("slot") or {}
 
         # Prefer pure-GPU decode bucket timing over CPU wall clock!
         decode_ms = [
@@ -181,25 +189,27 @@ class SGLangEngineBackend(EngineBackendAdapter):
         else:
             median_step_ms = (wall_s / max(1, max_new_tokens)) * 1000.0
 
-        logits: list[list[float]] = []
+        # Collect teacher-forced step-0 token_id-aligned top-logprob maps (immune to
+        # autoregressive tie-break divergence while strictly verifying next-token logits).
+        logits: list[Any] = []
         if collect_logits and isinstance(outputs, list):
             for row in outputs:
                 meta = row.get("meta_info") or {}
                 top_lp = meta.get("output_top_logprobs") or []
-                vec: list[float] = []
-                for step_top in top_lp[:4]:
-                    if isinstance(step_top, list):
-                        for item in step_top[:4]:
-                            if isinstance(item, (list, tuple)) and item:
-                                vec.append(float(item[0]))
-                if vec:
-                    logits.append(vec)
+                step0_map: dict[str, float] = {}
+                if top_lp and isinstance(top_lp[0], list):
+                    for item in top_lp[0]:
+                        if isinstance(item, (list, tuple)) and len(item) >= 2:
+                            step0_map[str(int(item[1]))] = float(item[0])
+                if step0_map:
+                    logits.append(step0_map)
 
         return {
             "median_step_ms": median_step_ms,
             "wall_s": round(wall_s, 4),
             "tokens_per_s": round((len(prompts) * max_new_tokens) / wall_s, 2),
             "gpu_buckets": buckets,
+            "forward_modes": slot_info.get("forward_modes"),
             "logits": logits,
         }
 

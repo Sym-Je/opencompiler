@@ -50,6 +50,9 @@ class EngineBackendAdapter:
     def timing_snapshot(self) -> dict[str, Any]:
         raise NotImplementedError
 
+    def flush_cache(self) -> None:
+        return None
+
     def run_workload_sample(self, prompts: list[str], *, max_new_tokens: int = 32, collect_logits: bool = False) -> dict[str, Any]:
         raise NotImplementedError
 
@@ -148,17 +151,36 @@ class PersistentTierWorker:
         self.queue = FileQueueTransport(self.runtime_dir / "queues" / self.tier)
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._warmed_up = False
         self._job_durations: list[float] = []
         self._httpd: socketserver.TCPServer | None = None
 
-    def _measure_arm(self, *, collect_logits: bool = False) -> tuple[list[float], list[list[float]]]:
-        samples_ms: list[float] = []
-        logits: list[list[float]] = []
-        self.backend.reset_timing()
-        # Two warmup passes: first triggers any lazy JIT / populates prefix cache;
-        # second verifies warm steady-state before collecting timed repetitions.
+    def _ensure_engine_warmed_up(self) -> None:
+        if self._warmed_up:
+            return
+        # Trigger any one-time lazy JIT (TileLang/Triton/DeepGEMM) before timed A-B-A arms.
         self.backend.run_workload_sample(self.prompts, max_new_tokens=4, collect_logits=False)
-        warm = self.backend.run_workload_sample(self.prompts, max_new_tokens=4, collect_logits=collect_logits)
+        self.backend.run_workload_sample(self.prompts, max_new_tokens=4, collect_logits=False)
+        self._warmed_up = True
+
+    def _collect_cold_and_cached_logits(self) -> tuple[list[Any], list[Any]]:
+        self.backend.flush_cache()
+        cold = self.backend.run_workload_sample(
+            self.prompts, max_new_tokens=1, collect_logits=True
+        ).get("logits", [])
+        cached = self.backend.run_workload_sample(
+            self.prompts, max_new_tokens=1, collect_logits=True
+        ).get("logits", [])
+        return cold, cached
+
+    def _measure_arm(self, *, collect_logits: bool = False) -> tuple[list[float], list[Any], dict[str, Any]]:
+        samples_ms: list[float] = []
+        logits: list[Any] = []
+        last_meta: dict[str, Any] = {}
+        self.backend.reset_timing()
+        # Two warmup passes: populate prefix cache and reach steady-state clocks before timing.
+        self.backend.run_workload_sample(self.prompts, max_new_tokens=4, collect_logits=False)
+        warm = self.backend.run_workload_sample(self.prompts, max_new_tokens=1, collect_logits=collect_logits)
         if collect_logits:
             logits = warm.get("logits", [])
         for _ in range(self.repetitions):
@@ -166,7 +188,11 @@ class PersistentTierWorker:
                 self.prompts, max_new_tokens=self.max_new_tokens, collect_logits=False
             )
             samples_ms.append(float(res["median_step_ms"]))
-        return samples_ms, logits
+            last_meta = {
+                "gpu_buckets": res.get("gpu_buckets"),
+                "forward_modes": res.get("forward_modes"),
+            }
+        return samples_ms, logits, last_meta
 
     def execute_job(self, payload: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         action = payload.get("action", "evaluate_candidate")
@@ -174,6 +200,7 @@ class PersistentTierWorker:
         with self._lock:
             try:
                 if action == "profile_cupti":
+                    self._ensure_engine_warmed_up()
                     bundle_dir = payload.get("bundle_dir")
                     if bundle_dir:
                         self.backend.direct_swap(Path(bundle_dir), payload.get("manifest_digest"))
@@ -191,9 +218,10 @@ class PersistentTierWorker:
                     }
 
                 if action == "noop_calibration":
-                    b0, ref_cold = self._measure_arm(collect_logits=True)
-                    cand, cand_cold = self._measure_arm(collect_logits=True)
-                    b1, _ = self._measure_arm(collect_logits=False)
+                    self._ensure_engine_warmed_up()
+                    b0, ref_cold, b0_meta = self._measure_arm(collect_logits=True)
+                    cand, cand_cold, cand_meta = self._measure_arm(collect_logits=True)
+                    b1, _, _ = self._measure_arm(collect_logits=False)
                     aba = compute_paired_aba_ratio(b0, cand, b1)
                     num = verify_logits_panel(ref_cold, cand_cold) if ref_cold and cand_cold else {"passed": True}
                     ok = bool(aba["valid"] and num["passed"] and abs(aba["speedup"] - 1.0) <= 0.02)
@@ -202,30 +230,28 @@ class PersistentTierWorker:
                         "tier": self.tier,
                         "paired_aba": aba,
                         "numerical": num,
+                        "diagnostics": {"baseline": b0_meta, "candidate": cand_meta},
                         "elapsed_s": round(time.monotonic() - t0, 4),
                     }
 
                 if action == "evaluate_candidate":
+                    self._ensure_engine_warmed_up()
                     bundle_dir = Path(payload["bundle_dir"])
                     manifest_digest = payload.get("manifest_digest")
-                    # 1. Baseline before (collects cold + reused-prefix reference logits)
-                    b0, ref_cold = self._measure_arm(collect_logits=True)
-                    ref_cached = self.backend.run_workload_sample(
-                        self.prompts, max_new_tokens=4, collect_logits=True
-                    ).get("logits", [])
+                    # 1. Baseline before (collects genuine cold + reused-prefix reference logits)
+                    ref_cold, ref_cached = self._collect_cold_and_cached_logits()
+                    b0, _, b0_meta = self._measure_arm(collect_logits=False)
 
                     # 2. Hot-reload candidate
                     swap_info = self.backend.direct_swap(bundle_dir, manifest_digest)
                     try:
-                        cand_ms, cand_cold = self._measure_arm(collect_logits=True)
-                        cand_cached = self.backend.run_workload_sample(
-                            self.prompts, max_new_tokens=4, collect_logits=True
-                        ).get("logits", [])
+                        cand_cold, cand_cached = self._collect_cold_and_cached_logits()
+                        cand_ms, _, cand_meta = self._measure_arm(collect_logits=False)
                     finally:
                         restore_info = self.backend.restore_baseline()
 
                     # 3. Baseline after (drift guard)
-                    b1, _ = self._measure_arm(collect_logits=False)
+                    b1, _, _ = self._measure_arm(collect_logits=False)
 
                     aba = compute_paired_aba_ratio(b0, cand_ms, b1)
                     kv_gate = (
@@ -243,6 +269,7 @@ class PersistentTierWorker:
                         "restore": restore_info,
                         "paired_aba": aba,
                         "kv_verification": kv_gate,
+                        "diagnostics": {"baseline": b0_meta, "candidate": cand_meta},
                         "speedup": aba["speedup"] if passed else None,
                         "valid": passed,
                         "elapsed_s": round(time.monotonic() - t0, 4),

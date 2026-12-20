@@ -52,9 +52,22 @@ def cosine_and_max_diff(ref: Sequence[float], cand: Sequence[float]) -> tuple[fl
     return (cos, max_diff)
 
 
+def _align_logprob_maps(ref_map: dict[Any, float], cand_map: dict[Any, float]) -> tuple[list[float], list[float], bool]:
+    """Align two `{token_id: logprob}` step-0 maps over their union of keys."""
+    if not ref_map or not cand_map:
+        raise ValueError("Logprob maps must be non-empty")
+    keys = sorted(set(ref_map.keys()) | set(cand_map.keys()), key=str)
+    floor = min(min(ref_map.values()), min(cand_map.values())) - 1.0
+    ref_vec = [float(ref_map.get(k, floor)) for k in keys]
+    cand_vec = [float(cand_map.get(k, floor)) for k in keys]
+    ref_top1 = max(ref_map.items(), key=lambda kv: kv[1])[0]
+    cand_top1 = max(cand_map.items(), key=lambda kv: kv[1])[0]
+    return ref_vec, cand_vec, (str(ref_top1) == str(cand_top1))
+
+
 def verify_logits_panel(
-    ref_panel: Sequence[Sequence[float]],
-    cand_panel: Sequence[Sequence[float]],
+    ref_panel: Sequence[Any],
+    cand_panel: Sequence[Any],
     *,
     min_cosine: float = 0.9995,
     max_abs_diff: float = 0.15,
@@ -63,9 +76,24 @@ def verify_logits_panel(
     if len(ref_panel) != len(cand_panel) or not ref_panel:
         raise ValueError("Reference and candidate panels must be non-empty and equal length")
     cosines, diffs, jss = [], [], []
+    top1_matches = 0
+    is_map = isinstance(ref_panel[0], dict)
     for ref_row, cand_row in zip(ref_panel, cand_panel):
-        cos, diff = cosine_and_max_diff(ref_row, cand_row)
-        js = js_divergence(ref_row, cand_row) if math.isfinite(diff) else float("inf")
+        if isinstance(ref_row, dict) and isinstance(cand_row, dict):
+            r_vec, c_vec, t1 = _align_logprob_maps(ref_row, cand_row)
+            top1_matches += int(t1)
+            # Measure max_abs_diff over tokens present in both top-K maps (avoids tail cutoff jitter)
+            shared_keys = set(ref_row.keys()) & set(cand_row.keys())
+            if shared_keys:
+                shared_diff = max(abs(float(ref_row[k]) - float(cand_row[k])) for k in shared_keys)
+            else:
+                shared_diff = float("inf")
+            cos, _ = cosine_and_max_diff(r_vec, c_vec)
+            diff = shared_diff
+            js = js_divergence(r_vec, c_vec) if math.isfinite(diff) else float("inf")
+        else:
+            cos, diff = cosine_and_max_diff(ref_row, cand_row)
+            js = js_divergence(ref_row, cand_row) if math.isfinite(diff) else float("inf")
         cosines.append(cos)
         diffs.append(diff)
         jss.append(js)
@@ -79,7 +107,7 @@ def verify_logits_panel(
         and worst_diff <= max_abs_diff
         and worst_js <= max_js_div
     )
-    return {
+    out: dict[str, Any] = {
         "passed": passed,
         "cases": len(ref_panel),
         "min_cosine": worst_cos,
@@ -91,6 +119,9 @@ def verify_logits_panel(
             "max_js_div": max_js_div,
         },
     }
+    if is_map:
+        out["top1_agreement"] = round(top1_matches / len(ref_panel), 4)
+    return out
 
 
 def verify_kv_preservation(
