@@ -50,6 +50,20 @@ B300_THEORETICAL_SPEC = HardwareSpec(
     domain_chips=8,
 )
 
+# B300 SXM6 AC calibrated directly from Stage 2a real SM103 microbenchmarks (2026-12-20)
+B300_MEASURED_SPEC = HardwareSpec(
+    name="NVIDIA-B300-SXM6-AC",
+    source_level="own_micro",
+    hbm_capacity_gb=267.69,
+    hbm_bw_gb_s=6318.2,
+    bf16_tflops=1451.0,
+    fp8_tflops=2902.0,
+    nvlink_bw_gb_s=900.0,
+    collective_alpha_us=18.0,
+    graph_floor_us=47.42,
+    domain_chips=8,
+)
+
 
 @dataclass(frozen=True)
 class ModelSpec:

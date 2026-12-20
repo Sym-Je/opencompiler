@@ -1,7 +1,9 @@
 {
   "target": "Qwen4-35B-A3B",
-  "model_path": "/gpfs/share_weaver-data/models/Qwen/Qwen4-35B-A3B",
-  "hardware": "2xB300 SXM6 AC (1xB300 Fast Tier + 1xB300 Slow Tier, 267.69GB HBM3e/GPU)",
+  "model_path": "/gpfs/users/jixinpeng/opencompiler/runtime/models/Qwen4-35B-A3B-sglang",
+  "original_model_path": "/gpfs/share_weaver-data/models/Qwen/Qwen4-35B-A3B",
+  "sglang_source_root": "/gpfs/users/jixinpeng/opencompiler/runtime/sglang_src",
+  "hardware": "2xB300 SXM6 AC (1xB300 Fast Tier + 1xB300 Slow Tier, 267.69GB HBM3e/GPU, 6318 GB/s HBM, 1451 TFLOPS BF16)",
   "image": "harbor.local.clusters/bp/sglang-k31@sha256:8429941c1637606ae18536fd865657514222219bc53af628b540f3028b994c49",
   "tiers": ["fast", "slow"],
   "fast_tier": {
@@ -9,14 +11,14 @@
     "tp_size": 1,
     "ep_size": 1,
     "fast_layers": 12,
-    "mem_fraction_static": 0.80
+    "mem_fraction_static": 0.78
   },
   "slow_tier": {
     "gpus": 1,
     "tp_size": 1,
     "ep_size": 1,
     "fast_layers": 40,
-    "mem_fraction_static": 0.80
+    "mem_fraction_static": 0.78
   },
   "agent": {
     "harness": "antigravity",
@@ -26,6 +28,7 @@
   },
   "eval": {
     "agentx_dir": "/gpfs/shared_data/maas/agentx-kit",
-    "maas_replay_dir": "/gpfs/shared_data/maas/replay-datasets/k31-20261216-1100-1130"
+    "maas_replay_dir": "/gpfs/shared_data/maas/replay-datasets/k31-20261216-1100-1130",
+    "prompts_json": "/gpfs/users/jixinpeng/opencompiler/runtime/real_cohort_prompts.json"
   }
 }

@@ -13,5 +13,8 @@ dependencies = []
 opencompiler-mcp = "opencompiler.harness.mcp_server:main"
 opencompiler-campaign = "opencompiler.harness.orchestrator:main"
 
+[project.entry-points."sglang.general_plugins"]
+opencompiler = "opencompiler.engine.plugin:register"
+
 [tool.setuptools.packages.find]
 where = ["src"]
