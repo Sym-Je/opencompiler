@@ -45,11 +45,12 @@ def recapture_decode_graphs(runner: Any, *, bs_ladder: list[int] | None = None) 
 
     # Override capture_bs if compact ladder requested
     if bs_ladder and hasattr(runner, "server_args"):
-        if hasattr(runner.server_args, "cuda_graph_bs"):
-            runner.server_args.cuda_graph_bs = normalize_capture_bs(bs_ladder)
+        for field in ("cuda_graph_bs_decode", "cuda_graph_bs"):
+            if hasattr(runner.server_args, field):
+                setattr(runner.server_args, field, normalize_capture_bs(bs_ladder))
 
     captured = False
-    for method_name in ("init_cuda_graphs", "capture_cuda_graph"):
+    for method_name in ("recapture_decode_cuda_graph", "init_decode_cuda_graph", "init_cuda_graphs", "capture_cuda_graph"):
         fn = getattr(runner, method_name, None)
         if callable(fn):
             fn()

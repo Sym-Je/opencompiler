@@ -68,7 +68,7 @@ class SGLangEngineBackend(EngineBackendAdapter):
             "tp_size": self.tp_size,
             "trust_remote_code": True,
             "mem_fraction_static": mem_fraction_static,
-            "cuda_graph_bs": self.bs_ladder,
+            "cuda_graph_bs_decode": self.bs_ladder,
         }
         if self.ep_size > 1:
             engine_kwargs["ep_size"] = self.ep_size
@@ -78,7 +78,11 @@ class SGLangEngineBackend(EngineBackendAdapter):
             tc = cfg.get("text_config", cfg)
             total_layers = int(tc["num_hidden_layers"])
             if fast_num_layers < total_layers:
-                selected = default_fast_layer_ids(total_layers, target_count=fast_num_layers)
+                block_sz = int(tc.get("full_attention_interval", 1) or 1)
+                req_ids = list(tc.get("ple_layer_ids") or [])
+                selected = default_fast_layer_ids(
+                    total_layers, target_count=fast_num_layers, block_size=block_sz, required_ids=req_ids
+                )
                 self.subset_manifest = configure_fast_subset_env(self.model_path, selected)
                 engine_kwargs["json_model_override_args"] = json.dumps(self.subset_manifest["overrides"])
 

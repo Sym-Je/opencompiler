@@ -22,18 +22,42 @@ ENV_LAYER_SUBSET = "OPENCOMPILER_FAST_LAYER_SUBSET"
 _LAYER_RE = re.compile(r"^((?:[a-zA-Z0-9_]+\.)*layers\.)(\d+)(\..*)$")
 
 
-def default_fast_layer_ids(num_layers: int, target_count: int = 12) -> list[int]:
-    """Select evenly strided original layers preserving layer 0 and the final layer."""
+def default_fast_layer_ids(
+    num_layers: int,
+    target_count: int = 12,
+    *,
+    block_size: int = 1,
+    required_ids: Iterable[int] = (),
+) -> list[int]:
+    """Select representative original layers preserving endpoints, required IDs, and block periodicity."""
     if num_layers <= target_count:
         return list(range(num_layers))
     if target_count < 2:
         raise ValueError("target_count must be >= 2")
-    # Uniformly span [0, num_layers - 1] including both endpoints.
+
+    if block_size > 1 and num_layers % block_size == 0 and target_count % block_size == 0:
+        num_blocks = num_layers // block_size
+        keep_blocks = target_count // block_size
+        req_blocks = {int(i) // block_size for i in required_ids}
+        chosen_blocks = {0, num_blocks - 1} | req_blocks
+        if len(chosen_blocks) < keep_blocks:
+            step = (num_blocks - 1) / max(1, keep_blocks - 1)
+            for k in range(keep_blocks):
+                if len(chosen_blocks) >= keep_blocks:
+                    break
+                chosen_blocks.add(round(k * step))
+            for b in range(num_blocks):
+                if len(chosen_blocks) >= keep_blocks:
+                    break
+                chosen_blocks.add(b)
+        selected = []
+        for b in sorted(chosen_blocks)[:keep_blocks]:
+            selected.extend(range(b * block_size, (b + 1) * block_size))
+        return selected
+
     step = (num_layers - 1) / (target_count - 1)
-    selected = sorted({round(i * step) for i in range(target_count)})
-    selected[0] = 0
-    selected[-1] = num_layers - 1
-    return selected
+    selected_set = {round(i * step) for i in range(target_count)} | {0, num_layers - 1} | {int(i) for i in required_ids}
+    return sorted(selected_set)
 
 
 def build_subset_manifest(config: dict[str, Any], selected: list[int]) -> dict[str, Any]:
@@ -49,26 +73,27 @@ def build_subset_manifest(config: dict[str, Any], selected: list[int]) -> dict[s
             f"selected must be a sorted, unique proper subset of 0..{count - 1}; got {selected}"
         )
 
-    overrides: dict[str, Any] = {
-        "num_hidden_layers": len(selected),
-    }
+    mapping = {old: new for new, old in enumerate(selected)}
+    required_ple = list(text.get("ple_layer_ids") or [])
+    missing_ple = [i for i in required_ple if i not in mapping]
+    if missing_ple:
+        raise ValueError(f"Subset omits required ple_layer_ids: {missing_ple}")
 
-    # Handle nested text_config (e.g. Qwen4MoeForConditionalGeneration) vs flat config.
+    def _remap_text_block(src: dict[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {"num_hidden_layers": len(selected)}
+        if isinstance(src.get("layer_types"), list) and len(src["layer_types"]) == count:
+            out["layer_types"] = [src["layer_types"][i] for i in selected]
+        for list_field in ("mlp_only_layers", "ple_layer_ids"):
+            if isinstance(src.get(list_field), list):
+                out[list_field] = [mapping[i] for i in src[list_field] if i in mapping]
+        return out
+
     if "text_config" in config and isinstance(config["text_config"], dict):
         tc = copy.deepcopy(config["text_config"])
-        tc["num_hidden_layers"] = len(selected)
-        if isinstance(tc.get("layer_types"), list) and len(tc["layer_types"]) == count:
-            tc["layer_types"] = [tc["layer_types"][i] for i in selected]
-        if isinstance(tc.get("mlp_only_layers"), list):
-            mapping = {old: new for new, old in enumerate(selected)}
-            tc["mlp_only_layers"] = [mapping[i] for i in tc["mlp_only_layers"] if i in mapping]
-        overrides = {"text_config": tc}
+        tc.update(_remap_text_block(tc))
+        overrides: dict[str, Any] = {"text_config": tc}
     else:
-        if isinstance(text.get("layer_types"), list) and len(text["layer_types"]) == count:
-            overrides["layer_types"] = [text["layer_types"][i] for i in selected]
-        if isinstance(text.get("mlp_only_layers"), list):
-            mapping = {old: new for new, old in enumerate(selected)}
-            overrides["mlp_only_layers"] = [mapping[i] for i in text["mlp_only_layers"] if i in mapping]
+        overrides = _remap_text_block(text)
 
     return {
         "schema": 1,
