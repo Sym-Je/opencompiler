@@ -22,7 +22,7 @@ def run_campaign(
     num_workers: int = 4,
     budget_minutes: int = 120,
     model: str = DEFAULT_MODEL,
-    round_timeout_s: float = 600.0,
+    round_timeout_s: float = 1500.0,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     run_dir = run_dir.resolve()
@@ -69,6 +69,9 @@ def run_campaign(
             },
         )
         rounds = []
+        consecutive_hard_errors = 0
+        # Slight stagger prevents simultaneous startup bursts against CLI auth endpoint
+        time.sleep((idx - 1) * 2.5)
         try:
             prompt = build_worker_prompt(
                 worker_id=wid,
@@ -82,12 +85,22 @@ def run_campaign(
                 turn_prompt = (
                     prompt
                     if not rounds
-                    else "Continue optimizing: check experiment_result and board_read, iterate on the next highest-leverage improvement or ensemble peer wins."
+                    else "Continue optimizing: check protocol_status, experiment_result, and board_read; push past the current Slow champion by combining peer wins and attacking remaining CUPTI hotspots."
                 )
                 res = session.run_round(turn_prompt, timeout_s=remaining)
                 rounds.append(res)
-                if not res["ok"] and len(rounds) >= 3 and all(not r["ok"] for r in rounds[-3:]):
-                    break
+                productive_timeout = bool(res.get("timed_out") and int(res.get("event_count", 0)) >= 5)
+                if res["ok"] or productive_timeout:
+                    consecutive_hard_errors = 0
+                else:
+                    consecutive_hard_errors += 1
+                    if int(res.get("event_count", 0)) <= 2:
+                        # Reset broken resume handle if a transient transport error occurred
+                        if consecutive_hard_errors >= 2:
+                            session.conversation_id = None
+                    if consecutive_hard_errors >= 5:
+                        break
+                    time.sleep(min(20.0, 5.0 * consecutive_hard_errors))
         finally:
             session.close()
         return {"worker_id": wid, "rounds_run": len(rounds), "last_round": rounds[-1] if rounds else None}
