@@ -65,6 +65,10 @@ def _align_logprob_maps(ref_map: dict[Any, float], cand_map: dict[Any, float]) -
     return ref_vec, cand_vec, (str(ref_top1) == str(cand_top1))
 
 
+def _safe_float(val: float, *, fallback: float = 999.0) -> float:
+    return float(val) if math.isfinite(val) else fallback
+
+
 def verify_logits_panel(
     ref_panel: Sequence[Any],
     cand_panel: Sequence[Any],
@@ -72,17 +76,18 @@ def verify_logits_panel(
     min_cosine: float = 0.9995,
     max_abs_diff: float = 0.15,
     max_js_div: float = 0.01,
+    min_top1_agreement: float | None = None,
 ) -> dict[str, Any]:
     if len(ref_panel) != len(cand_panel) or not ref_panel:
         raise ValueError("Reference and candidate panels must be non-empty and equal length")
     cosines, diffs, jss = [], [], []
     top1_matches = 0
+    all_finite = True
     is_map = isinstance(ref_panel[0], dict)
     for ref_row, cand_row in zip(ref_panel, cand_panel):
         if isinstance(ref_row, dict) and isinstance(cand_row, dict):
             r_vec, c_vec, t1 = _align_logprob_maps(ref_row, cand_row)
             top1_matches += int(t1)
-            # Measure max_abs_diff over tokens present in both top-K maps (avoids tail cutoff jitter)
             shared_keys = set(ref_row.keys()) & set(cand_row.keys())
             if shared_keys:
                 shared_diff = max(abs(float(ref_row[k]) - float(cand_row[k])) for k in shared_keys)
@@ -90,56 +95,73 @@ def verify_logits_panel(
                 shared_diff = float("inf")
             cos, _ = cosine_and_max_diff(r_vec, c_vec)
             diff = shared_diff
-            js = js_divergence(r_vec, c_vec) if math.isfinite(diff) else float("inf")
+            js = js_divergence(r_vec, c_vec) if (math.isfinite(cos) and all(math.isfinite(x) for x in r_vec + c_vec)) else float("inf")
         else:
             cos, diff = cosine_and_max_diff(ref_row, cand_row)
             js = js_divergence(ref_row, cand_row) if math.isfinite(diff) else float("inf")
-        cosines.append(cos)
-        diffs.append(diff)
-        jss.append(js)
+        if not (math.isfinite(cos) and math.isfinite(diff) and math.isfinite(js)):
+            all_finite = False
+        cosines.append(_safe_float(cos, fallback=0.0))
+        diffs.append(_safe_float(diff, fallback=999.0))
+        jss.append(_safe_float(js, fallback=1.0))
 
     worst_cos = min(cosines)
     worst_diff = max(diffs)
     worst_js = max(jss)
+    top1_rate = round(top1_matches / len(ref_panel), 4) if is_map else None
     passed = (
-        math.isfinite(worst_diff)
+        all_finite
         and worst_cos >= min_cosine
         and worst_diff <= max_abs_diff
         and worst_js <= max_js_div
+        and (min_top1_agreement is None or (top1_rate is not None and top1_rate >= min_top1_agreement))
     )
     out: dict[str, Any] = {
         "passed": passed,
+        "all_finite": all_finite,
         "cases": len(ref_panel),
-        "min_cosine": worst_cos,
-        "max_abs_diff": worst_diff,
-        "max_js_div": worst_js,
+        "min_cosine": round(worst_cos, 6),
+        "max_abs_diff": round(worst_diff, 6),
+        "max_js_div": round(worst_js, 6),
         "thresholds": {
             "min_cosine": min_cosine,
             "max_abs_diff": max_abs_diff,
             "max_js_div": max_js_div,
+            **({"min_top1_agreement": min_top1_agreement} if min_top1_agreement is not None else {}),
         },
     }
-    if is_map:
-        out["top1_agreement"] = round(top1_matches / len(ref_panel), 4)
+    if top1_rate is not None:
+        out["top1_agreement"] = top1_rate
     return out
 
 
 def verify_kv_preservation(
-    cold_ref_logits: Sequence[Sequence[float]],
-    cold_cand_logits: Sequence[Sequence[float]],
-    cached_ref_logits: Sequence[Sequence[float]],
-    cached_cand_logits: Sequence[Sequence[float]],
+    cold_ref_logits: Sequence[Any],
+    cold_cand_logits: Sequence[Any],
+    cached_ref_logits: Sequence[Any],
+    cached_cand_logits: Sequence[Any],
     *,
     min_cosine: float = 0.9995,
     max_abs_diff: float = 0.15,
     max_js_div: float = 0.01,
+    min_top1_agreement: float | None = None,
 ) -> dict[str, Any]:
     """Dual cold + reused-prefix verification to catch silent KV cache contamination."""
     cold = verify_logits_panel(
-        cold_ref_logits, cold_cand_logits, min_cosine=min_cosine, max_abs_diff=max_abs_diff, max_js_div=max_js_div
+        cold_ref_logits,
+        cold_cand_logits,
+        min_cosine=min_cosine,
+        max_abs_diff=max_abs_diff,
+        max_js_div=max_js_div,
+        min_top1_agreement=min_top1_agreement,
     )
     cached = verify_logits_panel(
-        cached_ref_logits, cached_cand_logits, min_cosine=min_cosine, max_abs_diff=max_abs_diff, max_js_div=max_js_div
+        cached_ref_logits,
+        cached_cand_logits,
+        min_cosine=min_cosine,
+        max_abs_diff=max_abs_diff,
+        max_js_div=max_js_div,
+        min_top1_agreement=min_top1_agreement,
     )
     return {
         "passed": cold["passed"] and cached["passed"],

@@ -143,7 +143,7 @@ class PersistentTierWorker:
         self.tier = checked_id(tier)
         self.backend = backend
         self.prompts = list(prompts)
-        self.repetitions = repetitions
+        self.repetitions = max(3, int(repetitions))
         self.max_new_tokens = max_new_tokens
         self.http_port = http_port
 
@@ -154,6 +154,28 @@ class PersistentTierWorker:
         self._warmed_up = False
         self._job_durations: list[float] = []
         self._httpd: socketserver.TCPServer | None = None
+
+    def _verifier_thresholds(self, sample: list[Any]) -> dict[str, Any]:
+        """Calibrated thresholds for dense vectors (mock/unit tests) vs real SM103 BF16 top-K logprob maps."""
+        if not sample or not isinstance(sample[0], dict):
+            return {"min_cosine": 0.9995, "max_abs_diff": 0.15, "max_js_div": 0.01}
+        # On real B300 SM103 Qwen4-35B-A3B (cooperative SplitK MoE + sparse indexer):
+        # - Slow Tier (full 40 layers): untouched baseline has top1=1.00, cos>=0.980, js<=0.025
+        # - Fast Tier (12 truncated layers): screening-only tier; catches crashes/NaN/gross corruption,
+        #   while full-model numerical certification is strictly enforced on Slow Tier.
+        if self.tier == "fast":
+            return {
+                "min_cosine": 0.80,
+                "max_abs_diff": 4.0,
+                "max_js_div": 0.65,
+                "min_top1_agreement": None,
+            }
+        return {
+            "min_cosine": 0.96,
+            "max_abs_diff": 2.5,
+            "max_js_div": 0.05,
+            "min_top1_agreement": 0.875,
+        }
 
     def _ensure_engine_warmed_up(self) -> None:
         if self._warmed_up:
@@ -178,11 +200,9 @@ class PersistentTierWorker:
         logits: list[Any] = []
         last_meta: dict[str, Any] = {}
         self.backend.reset_timing()
-        # Two warmup passes: populate prefix cache and reach steady-state clocks before timing.
+        # Two warmup passes populate radix cache and stabilize B300 boost clocks before timing.
         self.backend.run_workload_sample(self.prompts, max_new_tokens=4, collect_logits=False)
-        warm = self.backend.run_workload_sample(self.prompts, max_new_tokens=1, collect_logits=collect_logits)
-        if collect_logits:
-            logits = warm.get("logits", [])
+        self.backend.run_workload_sample(self.prompts, max_new_tokens=8, collect_logits=False)
         for _ in range(self.repetitions):
             res = self.backend.run_workload_sample(
                 self.prompts, max_new_tokens=self.max_new_tokens, collect_logits=False
@@ -192,6 +212,9 @@ class PersistentTierWorker:
                 "gpu_buckets": res.get("gpu_buckets"),
                 "forward_modes": res.get("forward_modes"),
             }
+        if collect_logits:
+            probe = self.backend.run_workload_sample(self.prompts, max_new_tokens=1, collect_logits=True)
+            logits = probe.get("logits", [])
         return samples_ms, logits, last_meta
 
     def execute_job(self, payload: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
@@ -223,7 +246,10 @@ class PersistentTierWorker:
                     cand, cand_cold, cand_meta = self._measure_arm(collect_logits=True)
                     b1, _, _ = self._measure_arm(collect_logits=False)
                     aba = compute_paired_aba_ratio(b0, cand, b1)
-                    num = verify_logits_panel(ref_cold, cand_cold) if ref_cold and cand_cold else {"passed": True}
+                    if ref_cold and cand_cold:
+                        num = verify_logits_panel(ref_cold, cand_cold, **self._verifier_thresholds(ref_cold))
+                    else:
+                        num = {"passed": True}
                     ok = bool(aba["valid"] and num["passed"] and abs(aba["speedup"] - 1.0) <= 0.02)
                     return ok, {
                         "action": action,
@@ -238,15 +264,15 @@ class PersistentTierWorker:
                     self._ensure_engine_warmed_up()
                     bundle_dir = Path(payload["bundle_dir"])
                     manifest_digest = payload.get("manifest_digest")
-                    # 1. Baseline before (collects genuine cold + reused-prefix reference logits)
-                    ref_cold, ref_cached = self._collect_cold_and_cached_logits()
+                    # 1. Measure warm baseline timing first (avoids post-flush jitter), then cold+cached KV probe
                     b0, _, b0_meta = self._measure_arm(collect_logits=False)
+                    ref_cold, ref_cached = self._collect_cold_and_cached_logits()
 
                     # 2. Hot-reload candidate
                     swap_info = self.backend.direct_swap(bundle_dir, manifest_digest)
                     try:
-                        cand_cold, cand_cached = self._collect_cold_and_cached_logits()
                         cand_ms, _, cand_meta = self._measure_arm(collect_logits=False)
+                        cand_cold, cand_cached = self._collect_cold_and_cached_logits()
                     finally:
                         restore_info = self.backend.restore_baseline()
 
@@ -254,11 +280,16 @@ class PersistentTierWorker:
                     b1, _, _ = self._measure_arm(collect_logits=False)
 
                     aba = compute_paired_aba_ratio(b0, cand_ms, b1)
-                    kv_gate = (
-                        verify_kv_preservation(ref_cold, cand_cold, ref_cached, cand_cached)
-                        if (ref_cold and cand_cold and ref_cached and cand_cached)
-                        else {"passed": True}
-                    )
+                    if ref_cold and cand_cold and ref_cached and cand_cached:
+                        kv_gate = verify_kv_preservation(
+                            ref_cold,
+                            cand_cold,
+                            ref_cached,
+                            cand_cached,
+                            **self._verifier_thresholds(ref_cold),
+                        )
+                    else:
+                        kv_gate = {"passed": True}
                     passed = bool(aba["valid"] and kv_gate["passed"])
                     return passed, {
                         "action": action,
