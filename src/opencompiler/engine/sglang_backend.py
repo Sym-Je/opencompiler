@@ -166,12 +166,29 @@ class SGLangEngineBackend(EngineBackendAdapter):
         }
         self.reset_timing()
         t0 = time.monotonic()
-        outputs = self.engine.generate(
-            prompts,
-            sampling_params=sampling_params,
-            return_logprob=collect_logits,
-            top_logprobs_num=8 if collect_logits else 0,
-        )
+        if collect_logits:
+            # Evaluate each verification prompt deterministically at bs=1 to eliminate
+            # dynamic batch-splitting Split-K non-determinism while still testing
+            # exact cold-prefill and reused-prefix KV cache paths.
+            outputs = []
+            for p in prompts:
+                res_one = self.engine.generate(
+                    [p],
+                    sampling_params=sampling_params,
+                    return_logprob=True,
+                    top_logprobs_num=8,
+                )
+                if isinstance(res_one, list):
+                    outputs.extend(res_one)
+                else:
+                    outputs.append(res_one)
+        else:
+            outputs = self.engine.generate(
+                prompts,
+                sampling_params=sampling_params,
+                return_logprob=False,
+                top_logprobs_num=0,
+            )
         wall_s = max(1e-6, time.monotonic() - t0)
         snap = self.timing_snapshot()
         timing = snap.get("timing") or {}
