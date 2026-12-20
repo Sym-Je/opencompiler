@@ -52,12 +52,21 @@ def run_campaign(
     def _worker_loop(idx: int) -> dict[str, Any]:
         wid = f"neon-w{idx}"
         w_dir = run_dir / "workers" / wid
+        ws_dir = w_dir / "workspace"
         session = AgyWorkerSession(
             w_dir / "session",
-            w_dir / "workspace",
+            ws_dir,
             worker_id=wid,
             model=model,
             add_dirs=add_dirs,
+            extra_env={
+                "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
+                "OPENCOMPILER_CONFIG": str(config_path.resolve()),
+                "OPENCOMPILER_RUN_DIR": str(run_dir),
+                "OPENCOMPILER_RUNTIME_DIR": str(runtime_dir),
+                "OPENCOMPILER_WORKSPACE": str(ws_dir.resolve()),
+                "OPENCOMPILER_WORKER": wid,
+            },
         )
         rounds = []
         try:

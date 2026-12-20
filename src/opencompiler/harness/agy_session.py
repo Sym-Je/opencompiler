@@ -56,6 +56,7 @@ def invoke_agy_turn(
     effort: str = "high",
     conversation_id: str | None = None,
     add_dirs: tuple[Path, ...] = (),
+    extra_env: dict[str, str] | None = None,
     timeout_s: float = 600.0,
     agy_bin: str | None = None,
     auto_approve: bool = True,
@@ -84,6 +85,10 @@ def invoke_agy_turn(
     for d in add_dirs:
         cmd += ["--add-dir", str(Path(d).resolve())]
 
+    env = dict(os.environ)
+    if extra_env:
+        env.update(extra_env)
+
     invocation = {
         "argv": [a if a != prompt else "<prompt>" for a in cmd],
         "prompt_chars": len(prompt),
@@ -100,6 +105,7 @@ def invoke_agy_turn(
     proc = subprocess.Popen(
         cmd,
         cwd=workspace,
+        env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -213,6 +219,7 @@ class AgyWorkerSession:
         model: str = DEFAULT_MODEL,
         effort: str = "high",
         add_dirs: tuple[Path, ...] = (),
+        extra_env: dict[str, str] | None = None,
         agy_bin: str | None = None,
     ) -> None:
         self.session_dir = session_dir.resolve()
@@ -221,6 +228,7 @@ class AgyWorkerSession:
         self.model = model
         self.effort = effort
         self.add_dirs = add_dirs
+        self.extra_env = dict(extra_env or {})
         self.agy_bin = agy_bin
         self.session_dir.mkdir(parents=True, exist_ok=True)
         self.workspace.mkdir(parents=True, exist_ok=True)
@@ -252,6 +260,7 @@ class AgyWorkerSession:
             effort=self.effort,
             conversation_id=self.state.get("conversation_id"),
             add_dirs=self.add_dirs,
+            extra_env=self.extra_env,
             timeout_s=timeout_s,
             agy_bin=self.agy_bin,
         )
