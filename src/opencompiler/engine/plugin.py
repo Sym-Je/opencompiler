@@ -41,6 +41,24 @@ def _ensure_slot(scheduler: Any) -> CandidateSlot:
     return slot
 
 
+def _drain_pending_events(runner: Any, *, sync: bool = False) -> None:
+    pending = getattr(runner, "_opencompiler_pending_events", None)
+    timing = getattr(runner, "_opencompiler_timing", None)
+    if not pending or timing is None:
+        return
+    if sync:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+    while pending and (sync or pending[0][4].query()):
+        m, b, t, s_ev, e_ev = pending.pop(0)
+        try:
+            timing.record(m, b, t, float(s_ev.elapsed_time(e_ev)) / 1000.0)
+        except Exception:
+            pass
+
+
 def execute_rpc(scheduler: Any, payload: dict[str, Any]) -> dict[str, Any]:
     """Execute one transactional control command inside each rank's scheduler."""
     action = payload.get("action")
@@ -48,6 +66,7 @@ def execute_rpc(scheduler: Any, payload: dict[str, Any]) -> dict[str, Any]:
     try:
         slot = _ensure_slot(scheduler)
         if action == "status":
+            _drain_pending_events(slot.runner, sync=True)
             timing = getattr(slot.runner, "_opencompiler_timing", None)
             return {
                 "ok": True,
@@ -58,10 +77,70 @@ def execute_rpc(scheduler: Any, payload: dict[str, Any]) -> dict[str, Any]:
             }
 
         if action == "reset_timing":
+            _drain_pending_events(slot.runner, sync=True)
             timing = getattr(slot.runner, "_opencompiler_timing", None)
             if timing is not None:
                 timing.reset()
             return {"ok": True, "action": action, "elapsed_s": round(time.monotonic() - t0, 4)}
+
+        if action == "start_cupti":
+            import torch
+
+            prev = getattr(scheduler, "_opencompiler_profiler", None)
+            if prev is not None:
+                try:
+                    prev.__exit__(None, None, None)
+                except Exception:
+                    pass
+            acts = [torch.profiler.ProfilerActivity.CPU]
+            if torch.cuda.is_available():
+                acts.append(torch.profiler.ProfilerActivity.CUDA)
+            prof = torch.profiler.profile(activities=acts, record_shapes=False)
+            prof.__enter__()
+            scheduler._opencompiler_profiler = prof
+            return {"ok": True, "action": action, "elapsed_s": round(time.monotonic() - t0, 4)}
+
+        if action == "stop_cupti":
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            prof = getattr(scheduler, "_opencompiler_profiler", None)
+            scheduler._opencompiler_profiler = None
+            if prof is None:
+                return {"ok": False, "action": action, "error": "No active profiler"}
+            prof.__exit__(None, None, None)
+            avgs = prof.key_averages()
+            cuda_rows = []
+            total_cuda_us = 0.0
+            for item in avgs:
+                self_cuda = float(
+                    getattr(item, "self_device_time_total", getattr(item, "self_cuda_time_total", 0.0))
+                )
+                if self_cuda > 0:
+                    total_cuda_us += self_cuda
+                    cuda_rows.append((self_cuda, item.key, int(item.count)))
+            cuda_rows.sort(reverse=True)
+            top = [
+                {
+                    "name": name,
+                    "pct": round(us / max(1e-9, total_cuda_us) * 100.0, 2),
+                    "total_ms": round(us / 1000.0, 4),
+                    "calls": calls,
+                }
+                for us, name, calls in cuda_rows[:25]
+            ]
+            return {
+                "ok": True,
+                "action": action,
+                "profile": {
+                    "kind": "cupti_top_kernels_v1",
+                    "scored": False,
+                    "total_cuda_ms": round(total_cuda_us / 1000.0, 3),
+                    "kernels": top,
+                },
+                "elapsed_s": round(time.monotonic() - t0, 4),
+            }
 
         if action == "direct_swap":
             bundle_dir = Path(payload["bundle_dir"])

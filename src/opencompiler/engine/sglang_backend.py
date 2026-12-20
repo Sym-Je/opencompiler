@@ -74,6 +74,7 @@ class SGLangEngineBackend(EngineBackendAdapter):
             engine_kwargs["ep_size"] = self.ep_size
 
         if tier == "fast":
+            engine_kwargs["disable_prefill_cuda_graph"] = True
             cfg = json.loads((Path(self.model_path) / "config.json").read_text(encoding="utf-8"))
             tc = cfg.get("text_config", cfg)
             total_layers = int(tc["num_hidden_layers"])
@@ -97,31 +98,17 @@ class SGLangEngineBackend(EngineBackendAdapter):
         self.startup_s = round(time.monotonic() - t0, 3)
 
     def _rpc(self, payload: dict[str, Any]) -> dict[str, Any]:
-        tm = getattr(self.engine, "tokenizer_manager", None)
-        fn = getattr(tm, "send_rpc_request", None) or getattr(self.engine, "send_rpc_request", None)
-        if fn is None:
-            raise RuntimeError("SGLang Engine does not expose send_rpc_request")
-        import asyncio
+        import zmq
+        from sglang.srt.managers.io_struct import RpcReqInput, RpcReqOutput, sock_recv, sock_send
 
-        coro = fn(RPC_METHOD, {"payload": json.dumps(payload)})
-        if asyncio.iscoroutine(coro):
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                loop = None
-            if loop is not None:
-                import concurrent.futures
-
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-                    out = ex.submit(asyncio.run, coro).result()
-            else:
-                out = asyncio.run(coro)
-        else:
-            out = coro
-        msg = getattr(out, "message", None)
-        if isinstance(msg, str):
-            return json.loads(msg)
-        return {"ok": bool(getattr(out, "success", False)), "raw": str(out)}
+        obj = RpcReqInput(method=RPC_METHOD, parameters={"payload": json.dumps(payload)})
+        sock_send(self.engine.send_to_rpc, obj)
+        recv_req = sock_recv(self.engine.send_to_rpc, flags=zmq.BLOCKY)
+        if not isinstance(recv_req, RpcReqOutput):
+            raise RuntimeError(f"Unexpected RPC response type: {type(recv_req)}")
+        if isinstance(recv_req.message, str) and recv_req.message.strip().startswith("{"):
+            return json.loads(recv_req.message)
+        return {"ok": bool(recv_req.success), "message": recv_req.message}
 
     def info(self) -> dict[str, Any]:
         return {
@@ -219,35 +206,15 @@ class SGLangEngineBackend(EngineBackendAdapter):
         }
 
     def profile_cupti(self, prompts: list[str], *, max_new_tokens: int = 16) -> dict[str, Any]:
-        import torch
-
-        activities = [torch.profiler.ProfilerActivity.CPU]
-        if torch.cuda.is_available():
-            activities.append(torch.profiler.ProfilerActivity.CUDA)
-        with torch.profiler.profile(activities=activities, record_shapes=False) as prof:
+        # Warm prefix cache first so CUPTI profiles steady-state decode + sparse attention + MoE
+        self.run_workload_sample(prompts[: min(8, len(prompts))], max_new_tokens=4)
+        start_res = self._rpc({"action": "start_cupti"})
+        if not start_res.get("ok"):
+            raise RuntimeError(f"start_cupti failed: {start_res}")
+        try:
             self.run_workload_sample(prompts[: min(8, len(prompts))], max_new_tokens=max_new_tokens)
-
-        avgs = prof.key_averages()
-        cuda_rows = []
-        total_cuda_us = 0.0
-        for item in avgs:
-            self_cuda = float(getattr(item, "self_device_time_total", getattr(item, "self_cuda_time_total", 0.0)))
-            if self_cuda > 0:
-                total_cuda_us += self_cuda
-                cuda_rows.append((self_cuda, item.key, int(item.count)))
-        cuda_rows.sort(reverse=True)
-        top = [
-            {
-                "name": name,
-                "pct": round(us / max(1e-9, total_cuda_us) * 100.0, 2),
-                "total_ms": round(us / 1000.0, 4),
-                "calls": calls,
-            }
-            for us, name, calls in cuda_rows[:20]
-        ]
-        return {
-            "kind": "cupti_top_kernels_v1",
-            "scored": False,
-            "total_cuda_ms": round(total_cuda_us / 1000.0, 3),
-            "kernels": top,
-        }
+        finally:
+            stop_res = self._rpc({"action": "stop_cupti"})
+        if not stop_res.get("ok"):
+            raise RuntimeError(f"stop_cupti failed: {stop_res}")
+        return stop_res["profile"]

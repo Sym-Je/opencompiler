@@ -155,7 +155,9 @@ class PersistentTierWorker:
         samples_ms: list[float] = []
         logits: list[list[float]] = []
         self.backend.reset_timing()
-        # Prefix-cache warmup pass (keeps prompts resident across measurements, TKCC §4.2)
+        # Two warmup passes: first triggers any lazy JIT / populates prefix cache;
+        # second verifies warm steady-state before collecting timed repetitions.
+        self.backend.run_workload_sample(self.prompts, max_new_tokens=4, collect_logits=False)
         warm = self.backend.run_workload_sample(self.prompts, max_new_tokens=4, collect_logits=collect_logits)
         if collect_logits:
             logits = warm.get("logits", [])
