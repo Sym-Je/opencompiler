@@ -54,13 +54,11 @@ class SGLangEngineBackend(EngineBackendAdapter):
             p.mkdir(parents=True, exist_ok=True)
             os.environ.setdefault(env_key, str(p))
 
-        # Ensure opencompiler plugin hooks register inside SGLang workers
+        # Ensure opencompiler plugin entry-point (`sglang.srt.plugins`) is whitelisted
         existing_plugins = os.environ.get("SGLANG_PLUGINS", "").strip()
-        if "opencompiler.engine.plugin" not in existing_plugins:
+        if "opencompiler" not in [x.strip() for x in existing_plugins.split(",") if x.strip()]:
             os.environ["SGLANG_PLUGINS"] = (
-                f"{existing_plugins},opencompiler.engine.plugin"
-                if existing_plugins
-                else "opencompiler.engine.plugin"
+                f"{existing_plugins},opencompiler" if existing_plugins else "opencompiler"
             )
 
         engine_kwargs: dict[str, Any] = {
