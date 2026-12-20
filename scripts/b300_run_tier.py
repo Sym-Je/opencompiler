@@ -33,7 +33,7 @@ def main() -> int:
     p.add_argument("--fast-layers", type=int, default=12)
     p.add_argument("--mem-fraction", type=float, default=0.80)
     p.add_argument("--prompts-json", type=Path, default=None)
-    p.add_argument("--repetitions", type=int, default=3)
+    p.add_argument("--repetitions", type=int, default=5)
     p.add_argument("--max-new-tokens", type=int, default=32)
     p.add_argument("--http-port", type=int, default=0)
     p.add_argument("--mock", action="store_true")

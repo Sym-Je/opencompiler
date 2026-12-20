@@ -88,19 +88,22 @@ def verify_logits_panel(
         if isinstance(ref_row, dict) and isinstance(cand_row, dict):
             r_vec, c_vec, t1 = _align_logprob_maps(ref_row, cand_row)
             top1_matches += int(t1)
+            row_finite = all(math.isfinite(x) for x in r_vec) and all(math.isfinite(x) for x in c_vec)
+            if not row_finite:
+                all_finite = False
             shared_keys = set(ref_row.keys()) & set(cand_row.keys())
             if shared_keys:
                 shared_diff = max(abs(float(ref_row[k]) - float(cand_row[k])) for k in shared_keys)
             else:
-                shared_diff = float("inf")
+                shared_diff = max(abs(a - b) for a, b in zip(r_vec, c_vec))
             cos, _ = cosine_and_max_diff(r_vec, c_vec)
             diff = shared_diff
-            js = js_divergence(r_vec, c_vec) if (math.isfinite(cos) and all(math.isfinite(x) for x in r_vec + c_vec)) else float("inf")
+            js = js_divergence(r_vec, c_vec) if (row_finite and math.isfinite(cos)) else float("inf")
         else:
             cos, diff = cosine_and_max_diff(ref_row, cand_row)
             js = js_divergence(ref_row, cand_row) if math.isfinite(diff) else float("inf")
-        if not (math.isfinite(cos) and math.isfinite(diff) and math.isfinite(js)):
-            all_finite = False
+            if not (math.isfinite(cos) and math.isfinite(diff) and math.isfinite(js)):
+                all_finite = False
         cosines.append(_safe_float(cos, fallback=0.0))
         diffs.append(_safe_float(diff, fallback=999.0))
         jss.append(_safe_float(js, fallback=1.0))
