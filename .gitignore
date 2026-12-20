@@ -10,6 +10,7 @@ artifacts/
 cache/
 runtime/
 runs/
+RUN/
 work/
 *.log
 *.safetensors
