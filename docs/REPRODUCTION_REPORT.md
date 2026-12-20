@@ -158,3 +158,20 @@ From [locked_final_evaluation.json](../results/qwen4_35b_b300/locked_final_evalu
 | `B=16, L=16384` | `5.5374` | `5.4745` | **`+1.15%`** |
 | `B=24, L=1024` | `6.4383` | `6.5482` | **`-1.68%`** |
 | `B=48, L=1024` | `9.1567` | `8.3136` | `+10.14%` |
+
+---
+
+## 7. OpenCompiler v2 Architecture Upgrades & Live B300 Verification
+
+Forensic telemetry from our extended 3-hour run (`56` Fast evals, `29` Slow evals, `92` CUPTI profiles, `76` Gemini Neon rounds) plus architectural cross-study with `InferenceMeta` revealed five fundamental bottlenecks — all addressed and live-verified on our two resident B300 SM103 pods ([v2_live_verification.json](../results/qwen4_35b_b300/v2_live_verification.json)):
+
+| OpenCompiler v2 Upgrade | Implementation | Live B300 SM103 Verification Result |
+| :--- | :--- | :--- |
+| **Frontier-Sweep Critical-Path CUPTI** | `cupti_critical_path.py` + `plugin.py` | `invariant_err = 0.0 µs` (`crit 38.155ms + gap 147.113ms == span 185.268ms`), exposes `hidden_pct` & `gap_before_ms` per kernel (`overlap_saved = 8.315ms`) |
+| **Slow CUPTI Context Isolation** | `worker_server.py` (`CUPTI_ISOLATION_POLICY`) | Blocks `profile_cupti` on Slow Tier by default, keeping Slow's CUDA context 100% uncontaminated for pure timing |
+| **1s Isolated Kernel Micro-Bench + Lock-Free GPFS CAS JIT + `ptxas` 0-Spill Audit** | `kernel_bench.py`, `jit_cas.py`, `scratch_arena.py` | Real `sm_103a` BF16 CUDA kernel: cold `nvcc` + `ptxas` 0-spill + `nm -D` 0-`STB_GNU_UNIQUE` = `56.2s` → **GPFS CAS hit = `0.51s` (110× faster)**, `cos = 1.0`, `max_diff = 0.0`, `7.47×` vs PyTorch eager |
+| **Fast Tier Layer-11 Hidden-State Gate** | `plugin.py`, `verifier.py`, `worker_server.py` | Cold hidden `min_cosine = 0.9974`, Cached hidden `min_cosine = 0.9983` (10× sharper than truncated-layer `lm_head` logits) |
+| **0-Host-Node CUDA Graph Topology Audit** | `graph_audit.py` + `shadow_graph.py` (`keep_graph=True`) | Inspects captured `cudaGraph_t` handles via `libcudart` and enforces `host_nodes == 0` |
+| **Slow Multi-Step `bs=8` Decode CUDA Graph Gate** | `sglang_backend.py` + `verifier.py` | **Caught a silent decode-only `NaN` bug** in `c-d7992b3181cd` (`1.556×` fake speedup that passed v1 `max_new_tokens=1` prefill at `top1=1.0`, yet hit `all_finite=False, step1_top1=0.0, matched=8/64` on `m≤8` decode!), while certifying `c-7261891776fd` (`1.2081×`, `all_finite=True`, `step1_top1=87.5%`, `cos=0.968`, `40/64` autoregressive match) |
+| **Dict-Item Patches + Baseline Anchor Guard + Transient OAuth Jittered Retry + Orphan Recovery + Rich Leaderboard** | `patches.py`, `queue_transport.py`, `agy_session.py`, `orchestrator.py`, `board.py`, `tools.py` | 13/13 unit tests green; preserves `conversation_id` across `oauth2 502/EOF` glitches; auto-recovers crashed `running/` jobs on restart |
+

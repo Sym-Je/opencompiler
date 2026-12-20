@@ -30,7 +30,23 @@ _NODE_TYPE_NAMES: dict[int, str] = {
 
 
 def _load_cudart() -> c.CDLL | None:
-    for lib_name in ("libcudart.so", "libcudart.so.13", "libcudart.so.12"):
+    import importlib.util
+    from pathlib import Path
+
+    candidates: list[str | None] = ["libcudart.so", "libcudart.so.13", "libcudart.so.12"]
+    try:
+        spec = importlib.util.find_spec("nvidia.cuda_runtime")
+        if spec and spec.submodule_search_locations:
+            for base in spec.submodule_search_locations:
+                lib_dir = Path(base) / "lib"
+                if lib_dir.is_dir():
+                    for p in sorted(lib_dir.glob("libcudart.so*")):
+                        candidates.append(str(p))
+    except Exception:
+        pass
+    candidates.append(None)  # RTLD_DEFAULT (in-process loaded libcudart)
+
+    for lib_name in candidates:
         try:
             lib = c.CDLL(lib_name)
             lib.cudaGraphGetNodes.argtypes = [c.c_void_p, c.POINTER(c.c_void_p), c.POINTER(c.c_size_t)]
@@ -41,7 +57,7 @@ def _load_cudart() -> c.CDLL | None:
                 lib.cudaGraphChildGraphNodeGetGraph.argtypes = [c.c_void_p, c.POINTER(c.c_void_p)]
                 lib.cudaGraphChildGraphNodeGetGraph.restype = c.c_int
             return lib
-        except OSError:
+        except (OSError, AttributeError):
             continue
     return None
 

@@ -57,12 +57,26 @@ def recapture_decode_graphs(runner: Any, *, bs_ladder: list[int] | None = None) 
     t_drop = time.monotonic()
 
     captured = False
-    for method_name in ("init_decode_cuda_graph", "recapture_decode_cuda_graph", "init_cuda_graphs", "capture_cuda_graph"):
-        fn = getattr(runner, method_name, None)
-        if callable(fn):
-            fn()
-            captured = True
-            break
+    orig_cuda_graph_cls = getattr(torch.cuda, "CUDAGraph", None)
+    patched_cg = False
+    if orig_cuda_graph_cls is not None and torch.cuda.is_available():
+        class _KeepGraphCUDAGraph(orig_cuda_graph_cls):  # type: ignore[misc, valid-type]
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                kwargs.setdefault("keep_graph", True)
+                super().__init__(*args, **kwargs)
+
+        torch.cuda.CUDAGraph = _KeepGraphCUDAGraph  # type: ignore[assignment]
+        patched_cg = True
+    try:
+        for method_name in ("init_decode_cuda_graph", "recapture_decode_cuda_graph", "init_cuda_graphs", "capture_cuda_graph"):
+            fn = getattr(runner, method_name, None)
+            if callable(fn):
+                fn()
+                captured = True
+                break
+    finally:
+        if patched_cg and orig_cuda_graph_cls is not None:
+            torch.cuda.CUDAGraph = orig_cuda_graph_cls  # type: ignore[assignment]
 
     if torch.cuda.is_available():
         torch.cuda.synchronize()
