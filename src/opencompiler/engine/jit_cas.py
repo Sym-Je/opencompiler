@@ -12,6 +12,7 @@ Enforces static hardware hygiene before loading:
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import importlib.util
 import json
@@ -27,6 +28,8 @@ from types import ModuleType
 from typing import Any, Sequence
 
 DEFAULT_CAS_ROOT = Path("/gpfs/users/jixinpeng/opencompiler/cache/cas")
+_STDERR_LOCK = threading.Lock()
+_RAW_CDLL_CACHE: dict[str, ctypes.CDLL] = {}
 
 _PTXAS_FUNC_RE = re.compile(r"Compiling entry function '([^']+)' for '([^']+)'")
 _PTXAS_STACK_RE = re.compile(r"(\d+)\s+bytes\s+stack\s+frame,\s+(\d+)\s+bytes\s+spill\s+stores,\s+(\d+)\s+bytes\s+spill\s+loads")
@@ -216,32 +219,35 @@ def compile_cuda_cas(
         nvcc_flags = [
             "-O3",
             "--use_fast_math",
+            "--threads=4",
             f"-gencode=arch=compute_{target_arch[3:]},code={target_arch}",
             "-Xptxas=-v",
             "-Xcompiler=-fPIC,-fno-gnu-unique",
             *extra_cuda_cflags,
         ]
         c_flags = ["-O3", "-fPIC", "-fno-gnu-unique", *extra_cflags]
+        os.environ.setdefault("MAX_JOBS", "4")
 
         # Capture compiler stdout/stderr for ptxas audit via temporary build log
-        old_fd_err = os.dup(2)
         log_file = stage / "ptxas_build.log"
-        with log_file.open("w+b") as lf:
-            os.dup2(lf.fileno(), 2)
-            try:
-                mod = load_inline(
-                    name=mod_name,
-                    cpp_sources=cpp_decl,
-                    cuda_sources=cuda_src,
-                    functions=list(functions) if functions is not None else None,
-                    extra_cuda_cflags=nvcc_flags,
-                    extra_cflags=c_flags,
-                    build_directory=str(stage),
-                    verbose=True,
-                )
-            finally:
-                os.dup2(old_fd_err, 2)
-                os.close(old_fd_err)
+        with _STDERR_LOCK:
+            old_fd_err = os.dup(2)
+            with log_file.open("w+b") as lf:
+                os.dup2(lf.fileno(), 2)
+                try:
+                    mod = load_inline(
+                        name=mod_name,
+                        cpp_sources=cpp_decl,
+                        cuda_sources=cuda_src,
+                        functions=list(functions) if functions is not None else None,
+                        extra_cuda_cflags=nvcc_flags,
+                        extra_cflags=c_flags,
+                        build_directory=str(stage),
+                        verbose=True,
+                    )
+                finally:
+                    os.dup2(old_fd_err, 2)
+                    os.close(old_fd_err)
 
         built_so = Path(getattr(mod, "__file__", "") or (stage / f"{mod_name}.so"))
         log_text = log_file.read_text(encoding="utf-8", errors="replace")
@@ -263,6 +269,124 @@ def compile_cuda_cas(
         os.replace(tmp_meta, meta_path)
 
         return mod, {
+            "cache_hit": "miss_compiled",
+            "digest": digest,
+            "arch": target_arch,
+            "so_path": str(final_so),
+            "audit": audit,
+            "elapsed_s": round(time.monotonic() - t0, 4),
+        }
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def compile_cuda_raw_cas(
+    name: str,
+    cuda_src: str,
+    *,
+    arch: str | None = None,
+    extra_cuda_cflags: Sequence[str] = (),
+    cache_root: Path | None = None,
+    allow_spills: bool = False,
+) -> tuple[ctypes.CDLL, dict[str, Any]]:
+    """Ultra-fast (~4-6s cold vs ~45s load_inline) C-ABI nvcc compiler backed by GPFS CAS.
+
+    Compiles pure `extern "C"` CUDA C++ directly with `nvcc -shared` (zero `<torch/extension.h>`,
+    zero pybind11 header parsing) and returns a `ctypes.CDLL` + `ptxas`/`nm` audit dict.
+    Invoke kernels with `ctypes.c_void_p(t.data_ptr())` and `ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)`.
+    """
+    t0 = time.monotonic()
+    target_arch = resolve_cuda_arch(arch)
+    abi = f"cabi-{target_arch}"
+    root = Path(cache_root or os.environ.get("OPENCOMPILER_CAS_DIR", str(DEFAULT_CAS_ROOT))).resolve()
+
+    canonical = json.dumps(
+        {
+            "kind": "cabi_v1",
+            "name": name,
+            "arch": target_arch,
+            "cuda_src": cuda_src,
+            "extra_cuda_cflags": list(extra_cuda_cflags),
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    digest = hashlib.sha256(canonical).hexdigest()[:24]
+    lib_name = f"oc_cabi_{re.sub(r'[^a-zA-Z0-9_]', '_', name)}_{digest}"
+
+    if lib_name in _RAW_CDLL_CACHE:
+        return _RAW_CDLL_CACHE[lib_name], {
+            "cache_hit": "memory",
+            "digest": digest,
+            "arch": target_arch,
+            "elapsed_s": 0.0,
+        }
+
+    entry_dir = root / abi / digest
+    entry_dir.mkdir(parents=True, exist_ok=True)
+    final_so = entry_dir / f"{lib_name}.so"
+    meta_path = entry_dir / "audit.json"
+
+    if final_so.is_file():
+        audit = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+        lib = ctypes.CDLL(str(final_so))
+        _RAW_CDLL_CACHE[lib_name] = lib
+        return lib, {
+            "cache_hit": "cas_disk",
+            "digest": digest,
+            "arch": target_arch,
+            "so_path": str(final_so),
+            "audit": audit,
+            "elapsed_s": round(time.monotonic() - t0, 4),
+        }
+
+    nvcc = shutil.which("nvcc") or "/usr/local/cuda/bin/nvcc"
+    if not Path(nvcc).is_file():
+        raise FileNotFoundError(f"nvcc not found at {nvcc}")
+
+    stage = Path("/tmp/opencompiler-jit-stage") / f"{lib_name}_{os.getpid()}_{threading.get_ident()}"
+    stage.mkdir(parents=True, exist_ok=True)
+    try:
+        cu_path = stage / f"{lib_name}.cu"
+        built_so = stage / f"{lib_name}.so"
+        cu_path.write_text(cuda_src, encoding="utf-8")
+        cmd = [
+            nvcc,
+            "-O3",
+            "--use_fast_math",
+            "--threads=4",
+            "-shared",
+            f"-gencode=arch=compute_{target_arch[3:]},code={target_arch}",
+            "-Xptxas=-v",
+            "-Xcompiler=-fPIC,-fno-gnu-unique",
+            *extra_cuda_cflags,
+            str(cu_path),
+            "-o",
+            str(built_so),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        log_text = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        if proc.returncode != 0 or not built_so.is_file():
+            raise RuntimeError(f"nvcc C-ABI compile failed (rc={proc.returncode}):\n{log_text[-2000:]}")
+
+        ptxas_rep = audit_ptxas_log(log_text, expected_arch=target_arch, allow_spills=allow_spills)
+        sym_rep = audit_shared_object_symbols(built_so)
+        audit = {"ptxas": ptxas_rep, "symbols": sym_rep, "arch": target_arch, "digest": digest, "cabi": True}
+
+        if not ptxas_rep["ok"]:
+            raise RuntimeError(f"ptxas 0-spill/arch audit failed: {ptxas_rep['violations']}")
+        if not sym_rep["ok"]:
+            raise RuntimeError(f"STB_GNU_UNIQUE symbol isolation failed: {sym_rep['gnu_unique_symbols']}")
+
+        tmp_so = entry_dir / f".{lib_name}.{os.getpid()}.{threading.get_ident()}.so.tmp"
+        shutil.copy2(built_so, tmp_so)
+        os.replace(tmp_so, final_so)
+        tmp_meta = entry_dir / f".audit.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp_meta.write_text(json.dumps(audit, indent=2), encoding="utf-8")
+        os.replace(tmp_meta, meta_path)
+
+        lib = ctypes.CDLL(str(final_so))
+        _RAW_CDLL_CACHE[lib_name] = lib
+        return lib, {
             "cache_hit": "miss_compiled",
             "digest": digest,
             "arch": target_arch,

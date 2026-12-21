@@ -27,7 +27,8 @@ Hard Contract:
 2. `context` exposes:
    - `context.model`, `context.model_runner`, `context.baseline_forward`, `context.rank`, `context.bundle_dir`
    - `context.replace_at_commit(owner, attr_name, replacement)` and `context.replace_dict_item(target_dict, key, value)` for 100% atomic reload/rollback (never mutate global modules or tactic dicts in-place outside these!)
-   - `context.compile_cuda(name, cuda_src, cpp_decl=..., functions=...)` — lock-free shared GPFS CAS compiler with automatic `ptxas` 0-spill & `STB_GNU_UNIQUE` audit (compiles once on Fast, reuses instantaneously on Slow!)
+   - `context.compile_cuda(name, cuda_src, cpp_decl=..., functions=...)` — lock-free shared GPFS CAS PyTorch extension compiler with automatic `ptxas` 0-spill & `STB_GNU_UNIQUE` audit (compiles once on Fast, reuses instantaneously on Slow!)
+   - `context.compile_cuda_raw(name, cuda_src)` — ultra-fast (~4-6s vs ~45s) pure C-ABI `nvcc -shared` compiler returning a `ctypes.CDLL` (zero `<torch/extension.h>` overhead; pass `ctypes.c_void_p(t.data_ptr())` + `torch.cuda.current_stream().cuda_stream`) with the same GPFS CAS & `ptxas` 0-spill audit!
    - `context.scratch_arena` — pre-allocated 256B-aligned static GPU scratch buffer (`alloc_view(name, shape, dtype)`) for 0-`cudaMalloc` CUDA-graph-safe intermediates.
 3. All optimizations must pass 0-host-node CUDA Graph audit (no `.item()` or `torch.cuda.synchronize()` inside hot `forward`), preserve resident weights & KV pools, pass Fast last-layer hidden-state gate + Slow multi-step decode & cold/cached KV gates, and never introduce lossy quantization.
 4. Unrestricted optimization space: inspect raw SGLang source at `{sglang_source_root}` directly (locate the target model class under `srt/models/`); write custom CUDA C++/PTX/CuTeDSL/Triton kernels, fuse epilogues & PDL chains, tune vendor library tiles/configs, remove dead/padded work, or dispatch across batch sizes.

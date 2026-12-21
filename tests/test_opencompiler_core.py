@@ -484,6 +484,82 @@ class TestOpenCompilerCore(unittest.TestCase):
             # Must always leave token_lock OFF after measurement so KV verification is never locked
             self.assertEqual(mb.lock_history[-1], "off")
 
+    def test_fail_fast_kv_abort_and_parallel_bench_pool(self) -> None:
+        import threading
+        import time
+        from opencompiler.engine.worker_server import MockEngineBackend, PersistentTierWorker
+
+        # 1. Fail-Fast KV abort: broken candidate must abort before candidate & b1 timing
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            cand_dir = tdp / "bad_cand"
+            cand_dir.mkdir()
+            (cand_dir / "forward.py").write_text(
+                "def build(ctx):\n"
+                "    class _Bad:\n"
+                "        def forward(self, *a, **kw):\n"
+                "            return ctx.baseline_forward(*a, **kw)\n"
+                "    return _Bad()\n",
+                encoding="utf-8",
+            )
+            mb = MockEngineBackend(tier="slow")
+            # Force candidate KV logits to fail numerical gate
+            orig_sample = mb.run_workload_sample
+            measure_calls = 0
+
+            def _counting_sample(prompts, *, max_new_tokens=32, collect_logits=False):
+                nonlocal measure_calls
+                out = orig_sample(prompts, max_new_tokens=max_new_tokens, collect_logits=collect_logits)
+                if collect_logits and mb.active_candidate != "baseline":
+                    out["logits"] = [[-x for x in row] for row in out["logits"]]
+                elif not collect_logits and max_new_tokens == 32:
+                    measure_calls += 1
+                return out
+
+            mb.run_workload_sample = _counting_sample  # type: ignore[method-assign]
+            w = PersistentTierWorker(tdp / "rt", "slow", mb, ["p1", "p2"], repetitions=3)
+            ok, res = w.execute_job({"action": "evaluate_candidate", "candidate_id": "c-bad", "bundle_dir": str(cand_dir)})
+            self.assertFalse(ok)
+            self.assertTrue(res.get("fail_fast"))
+            self.assertIsNone(res.get("paired_aba"))
+            # Only boot record (1) + b0 (3) should have run (cand=3 & b1=3 skipped!)
+            self.assertEqual(measure_calls, 4)
+
+        # 2. Parallel bench_kernel CPU compile pool in run_forever
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            mb = MockEngineBackend(tier="fast")
+            active_now = 0
+            max_concurrent = 0
+            cnt_lock = threading.Lock()
+
+            def _slow_compile_bench(script_source: str, *, gpu_lock_path: Path | None = None):
+                nonlocal active_now, max_concurrent
+                with cnt_lock:
+                    active_now += 1
+                    max_concurrent = max(max_concurrent, active_now)
+                time.sleep(0.25)
+                with cnt_lock:
+                    active_now -= 1
+                return {"ok": True, "speedup": 1.2, "compile_build_s": 0.25, "gpu_exec_s": 0.01}
+
+            mb.bench_kernel = _slow_compile_bench  # type: ignore[method-assign]
+            w = PersistentTierWorker(tdp / "rt", "fast", mb, ["p1"], repetitions=3)
+            j1 = w.queue.enqueue({"action": "bench_kernel", "script_source": "x=1"})["job_id"]
+            j2 = w.queue.enqueue({"action": "bench_kernel", "script_source": "x=2"})["job_id"]
+            t = threading.Thread(target=w.run_forever, kwargs={"poll_interval_s": 0.02}, daemon=True)
+            t.start()
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 5.0:
+                s1 = w.queue.get_status(j1).get("kind")
+                s2 = w.queue.get_status(j2).get("kind")
+                if s1 == "finished" and s2 == "finished":
+                    break
+                time.sleep(0.02)
+            w.stop()
+            t.join(timeout=2.0)
+            self.assertGreaterEqual(max_concurrent, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

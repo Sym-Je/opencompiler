@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from .artifacts import manifest_digest, read_bundle
-from .jit_cas import compile_cuda_cas
+from .jit_cas import compile_cuda_cas, compile_cuda_raw_cas
 from .patches import CandidatePatches
 from .scratch_arena import StaticScratchArena
 
@@ -179,6 +179,7 @@ class CandidateSlot:
                 replace_dict_item=self.patches.add_dict_item,
                 scratch_arena=self.scratch_arena,
                 compile_cuda=compile_cuda_cas,
+                compile_cuda_raw=compile_cuda_raw_cas,
                 bundle_dir=bundle_dir,
             )
             handle = build_fn(ctx)

@@ -169,11 +169,7 @@ class SGLangEngineBackend(EngineBackendAdapter):
         }
         self.reset_timing()
         capture_hidden = bool(collect_logits and self.tier == "fast")
-        if capture_hidden:
-            try:
-                self._rpc({"action": "set_hidden_capture", "enabled": True, "clear": True})
-            except Exception:
-                capture_hidden = False
+        per_prompt_hidden: list[Any] = []
         t0 = time.monotonic()
         try:
             if collect_logits:
@@ -182,12 +178,27 @@ class SGLangEngineBackend(EngineBackendAdapter):
                 # exact cold-prefill and reused-prefix KV cache paths.
                 outputs = []
                 for p in prompts:
+                    if capture_hidden:
+                        try:
+                            self._rpc({"action": "set_hidden_capture", "enabled": True, "clear": True})
+                        except Exception:
+                            capture_hidden = False
                     res_one = self.engine.generate(
                         [p],
                         sampling_params=sampling_params,
                         return_logprob=True,
                         top_logprobs_num=8,
                     )
+                    if capture_hidden:
+                        try:
+                            snap_p = self.timing_snapshot()
+                            hp = snap_p.get("hidden_probes") or []
+                            if hp:
+                                # Take ONLY the final chunk's last-token hidden state so chunked
+                                # prefill always yields exact 1-to-1 prompt alignment (cases == len(prompts)).
+                                per_prompt_hidden.append(hp[-1])
+                        except Exception:
+                            pass
                     if isinstance(res_one, list):
                         outputs.extend(res_one)
                     else:
@@ -212,7 +223,7 @@ class SGLangEngineBackend(EngineBackendAdapter):
         replay_timing = snap.get("replay_timing") or {}
         replay_buckets = replay_timing.get("buckets") or {}
         slot_info = snap.get("slot") or {}
-        hidden_probes = snap.get("hidden_probes") or []
+        hidden_probes = per_prompt_hidden if per_prompt_hidden else (snap.get("hidden_probes") or [])
 
         # Prefer pure-GPU CUDA Graph `.replay()` trimmed-mean timing (eliminates CPU metadata prep
         # and Python scheduler bubbles inside ModelRunner.forward!) when decode ran 100% on CUDA Graph.
@@ -311,13 +322,18 @@ class SGLangEngineBackend(EngineBackendAdapter):
                 probe_rows.append({"output_ids": [int(x) for x in out_ids], "step_top_logprobs": step_maps})
         return probe_rows
 
-    def bench_kernel(self, script_source: str) -> dict[str, Any]:
+    def bench_kernel(self, script_source: str, *, gpu_lock_path: Path | None = None) -> dict[str, Any]:
         """Run an isolated cold-L2 ABBA kernel micro-benchmark in a crash-isolated GPU child process.
 
         Isolating `bench_kernel` in its own CUDA context guarantees that an experimental
         CUDA/PTX/DSMEM `cudaErrorIllegalAddress` or segfault NEVER poisons or restarts
-        the resident SGLang Fast Tier engine.
+        the resident SGLang Fast Tier engine, while `gpu_lock_path` decouples lock-free
+        parallel CPU `nvcc` compilation from the ~2s exclusive GPU timing window.
         """
         from .kernel_bench import run_isolated_kernel_bench_subprocess
 
-        return run_isolated_kernel_bench_subprocess(script_source, timeout_s=240.0)
+        return run_isolated_kernel_bench_subprocess(
+            script_source,
+            timeout_s=240.0,
+            gpu_lock_path=gpu_lock_path,
+        )

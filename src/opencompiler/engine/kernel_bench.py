@@ -20,8 +20,11 @@ Contract for `bench_script`:
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import math
+import os
 import statistics
 import subprocess
 import sys
@@ -33,7 +36,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from .jit_cas import compile_cuda_cas
+from .jit_cas import compile_cuda_cas, compile_cuda_raw_cas
 from .scratch_arena import StaticScratchArena
 
 
@@ -94,8 +97,32 @@ def _verify_tensor_outputs(ref_out: Any, cand_out: Any, *, min_cosine: float = 0
     }
 
 
-def run_isolated_kernel_bench(script_source: str, *, work_dir: Path | None = None) -> dict[str, Any]:
-    """Execute one isolated cold-L2 ABBA kernel micro-benchmark on the live GPU."""
+@contextlib.contextmanager
+def _exclusive_gpu_lock(lock_path: Path | None):
+    if lock_path is None:
+        yield
+        return
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
+
+def run_isolated_kernel_bench(
+    script_source: str,
+    *,
+    work_dir: Path | None = None,
+    gpu_lock_path: Path | None = None,
+) -> dict[str, Any]:
+    """Execute one isolated cold-L2 ABBA kernel micro-benchmark on the live GPU.
+
+    When `gpu_lock_path` is provided, CPU `nvcc` compilation inside `build_benchmark(ctx)`
+    runs completely LOCK-FREE in parallel across workers; the exclusive GPU lock is acquired
+    ONLY for the ~1-2s GPU verification & cold-L2 ABBA timing phase!
+    """
     t0 = time.monotonic()
     import torch
 
@@ -106,6 +133,7 @@ def run_isolated_kernel_bench(script_source: str, *, work_dir: Path | None = Non
     ctx = SimpleNamespace(
         device=device,
         compile_cuda=compile_cuda_cas,
+        compile_cuda_raw=compile_cuda_raw_cas,
         scratch_arena=arena,
         work_dir=work_dir,
     )
@@ -116,6 +144,7 @@ def run_isolated_kernel_bench(script_source: str, *, work_dir: Path | None = Non
         raise TypeError("Kernel benchmark script must define `def build_benchmark(context):`")
 
     spec = build_fn(ctx)
+    t_build_done = time.monotonic()
     if not isinstance(spec, dict) or not callable(spec.get("ref_fn")) or not callable(spec.get("cand_fn")):
         raise TypeError("build_benchmark(context) must return dict with callable `ref_fn` and `cand_fn`")
 
@@ -126,55 +155,54 @@ def run_isolated_kernel_bench(script_source: str, *, work_dir: Path | None = Non
     iters = max(4, min(200, int(spec.get("iters", 32))))
     l2_mb = max(0, min(256, int(spec.get("l2_evict_mb", 128))))
 
-    # 1. Warmup + Exact Accuracy Verification vs Reference
-    with torch.no_grad():
-        ref_out = ref_fn()
-        cand_out = cand_fn()
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
-        acc = _verify_tensor_outputs(ref_out, cand_out, min_cosine=min_cosine, max_abs_diff=max_abs_diff)
-
-        # 2. Cold-L2 Paired ABBA CUDA-Event Micro-Benchmark
-        evict_buf = (
-            torch.empty((l2_mb * 1024 * 1024 // 4,), dtype=torch.int32, device=device)
-            if (device.type == "cuda" and l2_mb > 0)
-            else None
-        )
-
-        def _evict_l2() -> None:
-            # Read-only L2 eviction (avoids dirty writeback interference!)
-            if evict_buf is not None:
-                _ = evict_buf.sum()
-
-        def _time_one(fn: Any) -> float:
+    # Acquire exclusive GPU lock ONLY for the ~1-2s GPU verification + ABBA timing window!
+    with _exclusive_gpu_lock(gpu_lock_path):
+        t_gpu0 = time.monotonic()
+        with torch.no_grad():
+            ref_out = ref_fn()
+            cand_out = cand_fn()
             if device.type == "cuda":
-                _evict_l2()
-                s = torch.cuda.Event(enable_timing=True)
-                e = torch.cuda.Event(enable_timing=True)
-                s.record()
+                torch.cuda.synchronize(device)
+            acc = _verify_tensor_outputs(ref_out, cand_out, min_cosine=min_cosine, max_abs_diff=max_abs_diff)
+
+            evict_buf = (
+                torch.empty((l2_mb * 1024 * 1024 // 4,), dtype=torch.int32, device=device)
+                if (device.type == "cuda" and l2_mb > 0)
+                else None
+            )
+
+            def _evict_l2() -> None:
+                if evict_buf is not None:
+                    _ = evict_buf.sum()
+
+            def _time_one(fn: Any) -> float:
+                if device.type == "cuda":
+                    _evict_l2()
+                    s = torch.cuda.Event(enable_timing=True)
+                    e = torch.cuda.Event(enable_timing=True)
+                    s.record()
+                    fn()
+                    e.record()
+                    e.synchronize()
+                    return float(s.elapsed_time(e)) * 1000.0
+                ts = time.perf_counter()
                 fn()
-                e.record()
-                e.synchronize()
-                return float(s.elapsed_time(e)) * 1000.0  # microseconds
-            ts = time.perf_counter()
-            fn()
-            return (time.perf_counter() - ts) * 1e6
+                return (time.perf_counter() - ts) * 1e6
 
-        # Warmup 5 iterations each
-        for _ in range(5):
-            ref_fn()
-            cand_fn()
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
+            for _ in range(5):
+                ref_fn()
+                cand_fn()
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
 
-        ref_us: list[float] = []
-        cand_us: list[float] = []
-        # Paired ABBA interleaving cancels clock & thermal drift!
-        for _ in range(iters // 2):
-            ref_us.append(_time_one(ref_fn))
-            cand_us.append(_time_one(cand_fn))
-            cand_us.append(_time_one(cand_fn))
-            ref_us.append(_time_one(ref_fn))
+            ref_us: list[float] = []
+            cand_us: list[float] = []
+            for _ in range(iters // 2):
+                ref_us.append(_time_one(ref_fn))
+                cand_us.append(_time_one(cand_fn))
+                cand_us.append(_time_one(cand_fn))
+                ref_us.append(_time_one(ref_fn))
+        t_gpu_s = time.monotonic() - t_gpu0
 
     ref_med = statistics.median(ref_us)
     cand_med = statistics.median(cand_us)
@@ -187,6 +215,8 @@ def run_isolated_kernel_bench(script_source: str, *, work_dir: Path | None = Non
         "speedup": round(speedup, 4),
         "iters": len(ref_us),
         "l2_evict_mb": l2_mb,
+        "compile_build_s": round(t_build_done - t0, 4),
+        "gpu_exec_s": round(t_gpu_s, 4),
         "elapsed_s": round(time.monotonic() - t0, 4),
     }
 
@@ -195,9 +225,11 @@ def run_isolated_kernel_bench_subprocess(
     script_source: str,
     *,
     timeout_s: float = 240.0,
+    gpu_lock_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run `run_isolated_kernel_bench` in an isolated child process so sticky CUDA errors
-    (`cudaErrorIllegalAddress`, misaligned access, SIGSEGV) cannot poison the parent SGLang engine.
+    (`cudaErrorIllegalAddress`, misaligned access, SIGSEGV) cannot poison the parent SGLang engine,
+    and CPU compilation runs lock-free in parallel while GPU timing acquires `gpu_lock_path`.
     """
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="oc_kbench_") as tmp:
@@ -205,13 +237,19 @@ def run_isolated_kernel_bench_subprocess(
         script_path = td / "bench_script.py"
         out_path = td / "result.json"
         script_path.write_text(script_source, encoding="utf-8")
+        cmd = [sys.executable, "-m", "opencompiler.engine.kernel_bench", str(script_path), str(out_path)]
+        if gpu_lock_path is not None:
+            cmd.append(str(gpu_lock_path))
+        env = dict(os.environ)
+        env.setdefault("MAX_JOBS", "4")
         try:
             proc = subprocess.run(
-                [sys.executable, "-m", "opencompiler.engine.kernel_bench", str(script_path), str(out_path)],
+                cmd,
                 capture_output=True,
                 text=True,
                 timeout=timeout_s,
                 check=False,
+                env=env,
             )
         except subprocess.TimeoutExpired:
             return {
@@ -239,12 +277,22 @@ def run_isolated_kernel_bench_subprocess(
 
 
 def _main() -> None:
-    if len(sys.argv) != 3:
-        raise SystemExit("Usage: python -m opencompiler.engine.kernel_bench <script.py> <out.json>")
+    if len(sys.argv) not in (3, 4):
+        raise SystemExit("Usage: python -m opencompiler.engine.kernel_bench <script.py> <out.json> [gpu_lock_path]")
     script_path = Path(sys.argv[1])
     out_path = Path(sys.argv[2])
+    gpu_lock_path = Path(sys.argv[3]) if len(sys.argv) == 4 else None
     try:
-        res = run_isolated_kernel_bench(script_path.read_text(encoding="utf-8"), work_dir=script_path.parent)
+        # Lower CPU scheduling priority slightly so parallel nvcc builds never starve SGLang's scheduler
+        try:
+            os.nice(8)
+        except OSError:
+            pass
+        res = run_isolated_kernel_bench(
+            script_path.read_text(encoding="utf-8"),
+            work_dir=script_path.parent,
+            gpu_lock_path=gpu_lock_path,
+        )
     except Exception as exc:
         import traceback
 
