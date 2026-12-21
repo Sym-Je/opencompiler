@@ -179,8 +179,7 @@ def run_campaign(
                         + f"\n\nSession refresh note (~{rem_min} min remaining in campaign): "
                         "Start immediately by running `protocol_status` and `board_read` (limit 25), "
                         "inspecting your existing workspace directories, and building on the latest Slow Champion "
-                        "and peer breakthroughs (including custom Blackwell CuTeDSL/Triton/PDL/MoE/GDN/SparseAttn ideas). "
-                        "Avoid re-trying dead ends already documented on the board."
+                        "and peer breakthroughs. Avoid re-trying dead ends already documented on the board."
                     )
                 else:
                     turn_prompt = (

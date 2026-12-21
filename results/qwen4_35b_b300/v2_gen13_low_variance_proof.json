@@ -1,0 +1,90 @@
+{
+  "before_gen12_baseline_noop": {
+    "speedup": 0.9909,
+    "drift_pct": 1.765,
+    "max_cv_pct": 1.402,
+    "b0_cv_pct": 0.874,
+    "cand_cv_pct": 0.808,
+    "b1_cv_pct": 1.402
+  },
+  "after_gen13_slow_noop": {
+    "ok": true,
+    "timing_source": "pure_cuda_graph_replay",
+    "token_lock": {
+      "mode": "lock",
+      "ref_decode_steps": 31,
+      "ref_extend_tokens": 8
+    },
+    "paired_aba": {
+      "valid": true,
+      "speedup": 1.0000823234008835,
+      "baseline_median_ms": 5.457900810241699,
+      "candidate_median_ms": 5.45745153427124,
+      "drift_pct": 0.010600689796182606,
+      "max_cv_pct": 0.052074527390324844,
+      "arms": {
+        "baseline_before": {
+          "median_ms": 5.4576115226745605,
+          "mean_ms": 5.458631853376116,
+          "std_ms": 0.002489327233132472,
+          "cv_pct": 0.04560350102366484,
+          "n": 7
+        },
+        "candidate": {
+          "median_ms": 5.45745153427124,
+          "mean_ms": 5.458130272456578,
+          "std_ms": 0.0028422955437300127,
+          "cv_pct": 0.052074527390324844,
+          "n": 7
+        },
+        "baseline_after": {
+          "median_ms": 5.458190097808838,
+          "mean_ms": 5.457937567574637,
+          "std_ms": 0.0013169122504414804,
+          "cv_pct": 0.02412838611905708,
+          "n": 7
+        }
+      }
+    }
+  },
+  "after_gen13_slow_champion_c_ae816f3e9c94": {
+    "ok": true,
+    "valid": true,
+    "speedup": 1.2849908789041293,
+    "timing_source": "pure_cuda_graph_replay",
+    "paired_aba": {
+      "valid": true,
+      "speedup": 1.2849908789041293,
+      "baseline_median_ms": 5.460702104568481,
+      "candidate_median_ms": 4.249603786468506,
+      "drift_pct": 0.04840444979825303,
+      "max_cv_pct": 0.0637266809880925,
+      "arms": {
+        "baseline_before": {
+          "median_ms": 5.462023715972901,
+          "mean_ms": 5.462281529562814,
+          "std_ms": 0.002729215240288055,
+          "cv_pct": 0.04996474871383083,
+          "n": 7
+        },
+        "candidate": {
+          "median_ms": 4.249603786468506,
+          "mean_ms": 4.2506576401846745,
+          "std_ms": 0.0027088030342564684,
+          "cv_pct": 0.0637266809880925,
+          "n": 7
+        },
+        "baseline_after": {
+          "median_ms": 5.459380493164063,
+          "mean_ms": 5.46000842503139,
+          "std_ms": 0.0016926531205280308,
+          "cv_pct": 0.03100092506758906,
+          "n": 7
+        }
+      }
+    },
+    "kv_passed": true,
+    "decode8_matched_tokens": 54,
+    "elapsed_s": 27.5754
+  }
+}
