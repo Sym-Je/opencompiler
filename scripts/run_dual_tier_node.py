@@ -114,17 +114,47 @@ def main() -> int:
         else {tiers[0]: ",".join(str(i) for i in range(0, g))}
     )
 
+    def _wait_tier_ready(tier: str, started_at: float, proc: subprocess.Popen, timeout_s: float = 420.0) -> bool:
+        ep = a.runtime_dir / "endpoints" / f"{tier}.json"
+        deadline = time.time() + timeout_s
+        while not stop and time.time() < deadline:
+            if proc.poll() is not None:
+                return False
+            if ep.is_file():
+                try:
+                    data = json.loads(ep.read_text(encoding="utf-8"))
+                    if data.get("status") == "ready" and float(data.get("heartbeat_at") or 0.0) > started_at:
+                        return True
+                except Exception:
+                    pass
+            time.sleep(2.0)
+        return False
+
     try:
+        # Clear stale endpoint files from any prior model/run
         for tier in tiers:
+            ep = a.runtime_dir / "endpoints" / f"{tier}.json"
+            try:
+                ep.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+        for idx, tier in enumerate(tiers):
+            if stop:
+                break
             env = dict(base_env)
             env["CUDA_VISIBLE_DEVICES"] = gpu_slices[tier]
             lf = (log_dir / f"tier_{tier}_{cfg.get('campaign_name', 'run')}.log").open("ab")
             files.append(lf)
             cmd = _build_cmd(tier)
+            t_launch = time.time()
             print(f"[dual-tier] starting tier={tier} GPUs={gpu_slices[tier]} cmd={' '.join(cmd)}", flush=True)
             procs[tier] = subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
-            # Stagger slightly so Fast & Slow don't spike CPU/GPFS simultaneously at second 0
-            time.sleep(3.0)
+            # Staged boot: wait for first tier to finish shard loading & register ready before starting second tier
+            # so peak host-RAM staging buffers never overlap across 2x 4-GPU replicas!
+            if idx == 0 and len(tiers) > 1:
+                ok_ready = _wait_tier_ready(tier, t_launch, procs[tier], timeout_s=420.0)
+                print(f"[dual-tier] staged boot tier={tier} ready={ok_ready} in {time.time() - t_launch:.1f}s", flush=True)
 
         while not stop:
             for tier, p in list(procs.items()):
