@@ -236,7 +236,8 @@ class CompilerTools:
             return {"candidate_id": cid, "checked_out_to": str(dest), "files": sorted(manifest["files"])}
 
         if name == "submit_candidate":
-            tier = args.get("tier", "fast")
+            default_tier = "fast" if "fast" in self.clients else next(iter(self.clients))
+            tier = args.get("tier", default_tier)
             if tier not in self.clients:
                 raise ValueError(f"Unknown tier {tier!r}; available: {sorted(self.clients)}")
             cid = checked_id(args["candidate_id"])
@@ -265,6 +266,8 @@ class CompilerTools:
             if phase not in ("decode", "prefill"):
                 raise ValueError(f"Unsupported profile phase {phase!r}; expected 'decode' or 'prefill'")
             payload: dict[str, Any] = {"action": "profile_cupti", "worker": self.worker, "phase": phase}
+            if "fast" not in self.clients:
+                payload["allow_slow_cupti"] = True
             if args.get("batch_size") is not None:
                 payload["batch_size"] = int(args["batch_size"])
             if args.get("compare_to_candidate_id"):

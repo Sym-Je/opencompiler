@@ -179,6 +179,7 @@ def run_campaign(
                 sglang_source_root=sglang_src,
                 budget_minutes=budget_minutes,
                 objective_desc=obj_desc,
+                tiers=tuple(cfg.get("tiers", ("fast", "slow"))),
             )
             while time.time() < deadline - 45.0:
                 remaining = max(60.0, min(round_timeout_s, deadline - time.time()))

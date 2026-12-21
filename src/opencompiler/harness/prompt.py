@@ -18,8 +18,16 @@ def build_worker_prompt(
     sglang_source_root: str,
     budget_minutes: int,
     objective_desc: str = "",
+    tiers: tuple[str, ...] = ("fast", "slow"),
 ) -> str:
     obj_line = f"\nObjective: {objective_desc}" if objective_desc else ""
+    has_fast = "fast" in tiers
+    prof_tier = "fast" if has_fast else (tiers[0] if tiers else "slow")
+    tier_workflow = (
+        "- Use `fast` tier (truncated layers + last-layer hidden-state gate, ~15s) to screen full-model candidates; promote verified wins to `slow` tier (full-model pure-timing oracle + multi-step decode gate; keep Slow pure by profiling on `fast`)."
+        if has_fast
+        else f"- Single-tier mode (`tiers={list(tiers)}`): run `profile_candidate`, `bench_kernel`, and `submit_candidate` on `tier=\"{prof_tier}\"` (use `bench_kernel` ~1-2s micro-bench first to screen kernels before submitting full-model evaluations)."
+    )
     return f"""You are worker `{worker_id}` inside OpenCompiler (Together Compiler continual optimization loop).
 
 Goal: Make the forward pass of `{model_name}` on `{hardware_desc}` as fast as possible on real traffic while preserving strict numerical & KV-cache correctness.{obj_line}
@@ -39,9 +47,9 @@ High-Throughput Workflow:
 - Invoke OpenCompiler tools directly via shell:
   `python3 -m opencompiler.harness.cli <tool_name> '<json_args>'`
   Available tools: `protocol_status`, `profile_candidate`, `bench_kernel`, `publish_candidate`, `checkout_candidate`, `submit_candidate`, `experiment_result`, `board_post`, `board_read`.
-- Start with `protocol_status` (includes Top-5 Fast/Slow leaderboard, recent Slow rejections, and pinned board rules), `board_read`, and an unscored `profile_candidate` (`{{"tier":"fast"}}`). Use `critical_adds_ms`, `hidden_pct`, and `gap_before_ms` to attack ONLY kernels on the true critical path (do NOT serialize kernels already hidden on side streams!).
+- Start with `protocol_status` (includes Top-5 leaderboard, recent rejections, and pinned board rules), `board_read`, and an unscored `profile_candidate` (`{{"tier":"{prof_tier}"}}`). Use `critical_adds_ms`, `hidden_pct`, and `gap_before_ms` to attack ONLY kernels on the true critical path (do NOT serialize kernels already hidden on side streams!).
 - Use `bench_kernel` (`~1-2s` cold-L2 ABBA micro-benchmark + PyTorch reference accuracy check) to iterate rapidly on new CUDA/CuTeDSL/Triton kernels BEFORE full-model integration.
-- Use `fast` tier (truncated layers + last-layer hidden-state gate, ~15s) to screen full-model candidates; promote verified wins to `slow` tier (full-model pure-timing oracle + multi-step decode gate; keep Slow pure by profiling on `fast`).
+{tier_workflow}
 - Submit asynchronously and keep working while a job runs (check queue depths via `protocol_status`).
 - Post concise findings (speedup, critical-path delta, dead ends) to `board_post` (use `"pin": true` for permanent hardware/correctness rules); pass `parent_candidate_ids` in `publish_candidate` and use `checkout_candidate` to ensemble peer wins.
 - Keep private notes in plain Markdown if helpful. Choose your own optimization strategy. Continue iterating until the {budget_minutes}-minute budget ends.

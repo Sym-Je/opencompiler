@@ -787,6 +787,11 @@ class TestOpenCompilerCore(unittest.TestCase):
             (tdp / "ws" / "k.py").write_text("x=1\n", encoding="utf-8")
             sub_bk = tools.call("bench_kernel", {"script_path": "k.py"})
             self.assertEqual(sub_bk["tier"], "slow")
+            sub_pr = tools.call("profile_candidate", {"phase": "prefill", "batch_size": 8})
+            self.assertEqual(sub_pr["tier"], "slow")
+            # Verify allow_slow_cupti was set in queued job payload
+            q_files = list((tdp / "rt" / "queues" / "slow" / "pending").glob("*.json"))
+            self.assertTrue(any(json.loads(p.read_text()).get("payload", {}).get("allow_slow_cupti") is True for p in q_files))
 
             # Production auto-load hook (`OPENCOMPILER_CHAMPION_DIR`) binds champion before CUDA graph capture
             import os
