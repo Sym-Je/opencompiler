@@ -33,7 +33,15 @@ def main() -> int:
     p.add_argument("--prompts-json", type=Path, default=None)
     p.add_argument("--repetitions", type=int, default=5)
     p.add_argument("--max-new-tokens", type=int, default=32)
+    p.add_argument("--config", type=Path, default=None, help="Optional campaign config.json to load `objective`")
+    p.add_argument("--objective-json", default=None, help="Optional JSON override for workload `objective`")
     a = p.parse_args()
+
+    objective = None
+    if a.config and a.config.is_file():
+        objective = json.loads(a.config.read_text(encoding="utf-8")).get("objective")
+    if a.objective_json:
+        objective = json.loads(a.objective_json)
 
     prompts = (
         json.loads(a.prompts_json.read_text(encoding="utf-8"))
@@ -55,8 +63,9 @@ def main() -> int:
         prompts,
         repetitions=a.repetitions,
         max_new_tokens=a.max_new_tokens,
+        objective=objective,
     )
-    print(f"[opencompiler] Persistent tier={a.tier} ready; runtime_dir={a.runtime_dir}", flush=True)
+    print(f"[opencompiler] Persistent tier={a.tier} ready; objective={worker.objective}; runtime_dir={a.runtime_dir}", flush=True)
     worker.run_forever()
     return 0
 

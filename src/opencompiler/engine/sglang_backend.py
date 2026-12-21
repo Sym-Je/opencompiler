@@ -284,19 +284,44 @@ class SGLangEngineBackend(EngineBackendAdapter):
             "hidden_probes": hidden_probes,
         }
 
-    def profile_cupti(self, prompts: list[str], *, max_new_tokens: int = 16) -> dict[str, Any]:
-        # Warm prefix cache first so CUPTI profiles steady-state decode + sparse attention + MoE
-        self.run_workload_sample(prompts[: min(8, len(prompts))], max_new_tokens=4)
+    def profile_cupti(
+        self,
+        prompts: list[str],
+        *,
+        max_new_tokens: int = 16,
+        phase: str = "decode",
+        batch_size: int | None = None,
+    ) -> dict[str, Any]:
+        phase = str(phase or "decode").lower()
+        if batch_size is not None and int(batch_size) > 0 and prompts:
+            bs = int(batch_size)
+            seed = prompts[0]
+            prof_prompts = [f"[prof-{i}] " + seed for i in range(bs)]
+        else:
+            prof_prompts = prompts[: min(8, len(prompts))]
+
+        if phase == "prefill":
+            # Cold cache + 1 output token isolates pure Prefill (`extend`) critical-path kernels
+            self.flush_cache()
+            capture_tokens = 1
+        else:
+            # Warm prefix cache first so CUPTI profiles steady-state Decode critical-path kernels
+            self.run_workload_sample(prof_prompts, max_new_tokens=4)
+            capture_tokens = max(4, int(max_new_tokens))
+
         start_res = self._rpc({"action": "start_cupti"})
         if not start_res.get("ok"):
             raise RuntimeError(f"start_cupti failed: {start_res}")
         try:
-            self.run_workload_sample(prompts[: min(8, len(prompts))], max_new_tokens=max_new_tokens)
+            self.run_workload_sample(prof_prompts, max_new_tokens=capture_tokens)
         finally:
             stop_res = self._rpc({"action": "stop_cupti"})
         if not stop_res.get("ok"):
             raise RuntimeError(f"stop_cupti failed: {stop_res}")
-        return stop_res["profile"]
+        prof = dict(stop_res["profile"])
+        prof["phase"] = phase
+        prof["batch_size"] = len(prof_prompts)
+        return prof
 
     def collect_multistep_decode_probe(
         self, prompts: list[str], *, steps: int = 8

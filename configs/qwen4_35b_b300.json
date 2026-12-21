@@ -6,6 +6,14 @@
   "hardware": "2xB300 SXM6 AC (1xB300 Fast Tier + 1xB300 Slow Tier, 267.69GB HBM3e/GPU, 6318 GB/s HBM, 1451 TFLOPS BF16)",
   "image": "harbor.local.clusters/bp/sglang-k31@sha256:8429941c1637606ae18536fd865657514222219bc53af628b540f3028b994c49",
   "tiers": ["fast", "slow"],
+  "objective": {
+    "mode": "decode",
+    "batch_sizes": [1, 8, 32],
+    "context_len": 4096,
+    "prefill_weight": 0.3,
+    "prefill_min_speedup": 0.95,
+    "decode_min_speedup": 0.95
+  },
   "fast_tier": {
     "gpus": 1,
     "tp_size": 1,

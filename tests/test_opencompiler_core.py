@@ -700,6 +700,94 @@ class TestOpenCompilerCore(unittest.TestCase):
             self.assertFalse(res["prefill"]["passed"])
             self.assertAlmostEqual(res["prefill"]["speedup"], 0.8, places=2)
 
+    def test_v32_configurable_objective_phase_cupti_and_single_gpu(self) -> None:
+        from opencompiler.engine.worker_server import (
+            PersistentTierWorker,
+            compute_objective_score,
+            normalize_objective,
+        )
+
+        # 1. Pure math check for decode multi-BS, prefill, and joint (Prefill^w * Decode^(1-w))
+        obj_dec = normalize_objective({"mode": "decode", "batch_sizes": [1, 8, 32]})
+        s_dec = compute_objective_score(obj_dec, decode_speedup=1.40, prefill_speedup=0.98, multi_bs_geomean=1.32, tier="slow")
+        self.assertTrue(s_dec["passed"])
+        self.assertEqual(s_dec["decode_source"], "multi_bs_geomean")
+        self.assertAlmostEqual(s_dec["score"], 1.32, places=4)
+
+        obj_pf = normalize_objective({"mode": "prefill", "decode_min_speedup": 0.95})
+        s_pf_ok = compute_objective_score(obj_pf, decode_speedup=0.97, prefill_speedup=1.25, tier="slow")
+        s_pf_bad = compute_objective_score(obj_pf, decode_speedup=0.88, prefill_speedup=1.40, tier="slow")
+        self.assertTrue(s_pf_ok["passed"])
+        self.assertAlmostEqual(s_pf_ok["score"], 1.25, places=4)
+        self.assertFalse(s_pf_bad["passed"])
+
+        obj_joint = normalize_objective({"mode": "joint", "batch_sizes": [1, 8, 32], "prefill_weight": 0.3})
+        s_j = compute_objective_score(obj_joint, decode_speedup=1.45, prefill_speedup=1.20, multi_bs_geomean=1.40, tier="slow")
+        self.assertTrue(s_j["passed"])
+        self.assertAlmostEqual(s_j["score"], (1.20 ** 0.3) * (1.40 ** 0.7), places=4)
+
+        # 2. End-to-end single-GPU mode (`tiers=["slow"]`) + joint objective + phase-aware CUPTI
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            mb = MockEngineBackend(tier="slow")
+            seen_profile_args: list[tuple[str, int | None]] = []
+
+            def _phase_profile(prompts, *, max_new_tokens=16, phase="decode", batch_size=None):
+                seen_profile_args.append((phase, batch_size))
+                return {
+                    "kind": "cupti_critical_path_v1",
+                    "phase": phase,
+                    "batch_size": batch_size or len(prompts),
+                    "total_span_ms": 10.0,
+                    "total_gap_ms": 0.5,
+                    "kernels": [{"name": f"{phase}_kernel", "critical_adds_ms": 9.5, "total_ms": 9.5, "calls": 10}],
+                }
+
+            orig_sample = mb.run_workload_sample
+
+            def _joint_sample(prompts, *, max_new_tokens=32, collect_logits=False):
+                out = orig_sample(prompts, max_new_tokens=max_new_tokens, collect_logits=collect_logits)
+                if not collect_logits:
+                    ext_s = 0.16 if mb.active_candidate != "baseline" else 0.20  # 1.25x prefill speedup
+                    out["gpu_buckets"] = {"extend/8/256": {"n": 1, "total_s": ext_s, "mean_ms": ext_s * 1000.0}}
+                return out
+
+            mb.profile_cupti = _phase_profile  # type: ignore[method-assign]
+            mb.run_workload_sample = _joint_sample  # type: ignore[method-assign]
+
+            cand_dir = tdp / "ws" / "joint_opt"
+            cand_dir.mkdir(parents=True)
+            (cand_dir / "forward.py").write_text(
+                "# MOCK_SPEEDUP=1.40\n"
+                "def build(ctx):\n"
+                "    class _C:\n"
+                "        def forward(self, *a, **kw): return ctx.baseline_forward(*a, **kw)\n"
+                "    return _C()\n",
+                encoding="utf-8",
+            )
+            w = PersistentTierWorker(
+                tdp / "rt", "slow", mb, ["p1", "p2"], repetitions=3,
+                objective={"mode": "joint", "prefill_weight": 0.3},
+            )
+            ok, res = w.execute_job({"action": "evaluate_candidate", "candidate_id": "c-j1", "bundle_dir": str(cand_dir)})
+            self.assertTrue(ok)
+            self.assertEqual(res["objective"]["mode"], "joint")
+            self.assertAlmostEqual(res["speedup"], (1.25 ** 0.3) * (1.40 ** 0.7), places=2)
+
+            # Phase-aware CUPTI passes phase & batch_size cleanly
+            ok_p, res_p = w.execute_job({"action": "profile_cupti", "allow_slow_cupti": True, "phase": "prefill", "batch_size": 16})
+            self.assertTrue(ok_p)
+            self.assertEqual(seen_profile_args[-1], ("prefill", 16))
+
+            # Single-GPU tools (`tiers=["slow"]`) routes bench_kernel & profile_candidate cleanly without requiring 'fast'
+            cfg = {"target": "TestModel", "tiers": ["slow"], "objective": {"mode": "joint", "batch_sizes": [1, 8, 32], "prefill_weight": 0.3}}
+            tools = CompilerTools(tdp / "run", tdp / "rt", tdp / "ws", "w1", cfg)
+            st = tools.call("protocol_status")
+            self.assertEqual(st["objective"]["mode"], "joint")
+            (tdp / "ws" / "k.py").write_text("x=1\n", encoding="utf-8")
+            sub_bk = tools.call("bench_kernel", {"script_path": "k.py"})
+            self.assertEqual(sub_bk["tier"], "slow")
+
 
 if __name__ == "__main__":
     unittest.main()

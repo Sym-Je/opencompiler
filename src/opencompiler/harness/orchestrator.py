@@ -160,12 +160,25 @@ def run_campaign(
             target_model = cfg.get("target")
             if not target_model:
                 raise ValueError(f"Campaign config {config_path} must specify a non-empty 'target' model name")
+            obj = cfg.get("objective") or {}
+            obj_mode = str(obj.get("mode", "decode")).lower()
+            obj_bs = obj.get("batch_sizes") or []
+            if obj_mode == "joint":
+                w = obj.get("prefill_weight", 0.3)
+                obj_desc = f"Maximize joint serving score Prefill^{w} * Decode^(1-{w}) across batch sizes {obj_bs or 'cohort'} (use `profile_candidate` with `phase='prefill'` and `phase='decode'` + `batch_size`)."
+            elif obj_mode == "prefill":
+                obj_desc = f"Maximize cold-cache Prefill (`extend`) speedup (Decode >= {obj.get('decode_min_speedup', 0.95)}x); use `profile_candidate` with `phase='prefill'`."
+            elif len(obj_bs) >= 2:
+                obj_desc = f"Maximize multi-concurrency Decode GeoMean speedup across batch sizes {obj_bs} with Prefill >= {obj.get('prefill_min_speedup', 0.95)}x (dispatch per active batch size as needed; use `profile_candidate` with `batch_size`)."
+            else:
+                obj_desc = ""
             base_prompt = build_worker_prompt(
                 worker_id=wid,
                 model_name=str(target_model),
                 hardware_desc=str(cfg.get("hardware", "single-GPU (Fast + Slow tiers)")),
                 sglang_source_root=sglang_src,
                 budget_minutes=budget_minutes,
+                objective_desc=obj_desc,
             )
             while time.time() < deadline - 45.0:
                 remaining = max(60.0, min(round_timeout_s, deadline - time.time()))

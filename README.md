@@ -4,7 +4,7 @@ A minimal, model-agnostic, high-throughput, ultra-low-variance **continual AI in
 
 Built around the **Bitter Lesson** first principles: zero model-specific hacks, zero hardcoded GPU architectures or personal paths, zero prescribed optimization playbooks, and zero redundant network/orchestration layers—just unrestricted engine source access, sub-0.06% variance ground-truth measurement, crash-isolated kernel iteration, and high-frequency multi-agent collaboration.
 
-> **Paper Reproduction Tag**: The full multi-GPU paper reproduction snapshot (including the blind analytical Cost Model `4.29%` Med `|RelErr|` / `100%` Pairwise Accuracy) is preserved at git tag **`v1-paper-repro`**. `main` focuses on the lean, general-purpose single-GPU **v3.1 (`gen-16`)** compiler engine.
+> **Paper Reproduction Tag**: The full multi-GPU paper reproduction snapshot (including the blind analytical Cost Model `4.29%` Med `|RelErr|` / `100%` Pairwise Accuracy) is preserved at git tag **`v1-paper-repro`**. `main` focuses on the lean, general-purpose single-GPU **v3.2 (`gen-20`)** compiler engine with configurable multi-BS/Prefill/Joint objectives.
 
 ---
 
@@ -21,8 +21,9 @@ Measured on resident single-GPU **NVIDIA B300 SXM6 AC (`sm_103`)** Fast (`12L`) 
 | **Crash Isolation (`bench_kernel`)** | In-process (4 restarts / 38m) | **Subprocess-isolated (`0` SGLang restarts)** | [`kernel_bench.py`](src/opencompiler/engine/kernel_bench.py) |
 | **Prefill Regression Protection** | Unchecked (allowed `-10.6%` Prefill regressions) | **Slow `Prefill >= 0.95×` hard gate + Champion `B∈{1,8,16,32}` snapshot** | [`v3_gen15_instruments_proof.json`](results/qwen4_35b_b300/v3_gen15_instruments_proof.json) |
 | **Zero-Privilege Hardware Microscope** | None (`ncu` blocked in non-privileged pods) | **Warm/Cold-L2 + auto `est_min_out_gbps` + `ptxas` SM occupancy/limiter + SASS mix** | [`v31_gen16_slim_proof.json`](results/qwen4_35b_b300/v31_gen16_slim_proof.json) |
-| **Critical-Path CUPTI Attribution** | Raw kernel totals | **Frontier-Sweep Critical Path (`inv_err=0.0ms`) + Contrastive `Δcritical_ms` Diff** | [`v3_gen15_instruments_proof.json`](results/qwen4_35b_b300/v3_gen15_instruments_proof.json) |
-| **Core Footprint & Hardcodes** | 31 files / 6,575L + 8 env/HW hardcodes | **27 files / 5,747L (`-1,245L` incl. scripts), `0` path/GPU/model hardcodes** | [`tests/test_opencompiler_core.py`](tests/test_opencompiler_core.py) |
+| **Critical-Path CUPTI Attribution** | Raw kernel totals | **Phase- & BS-Aware (`phase='prefill'|'decode'`, `batch_size`) Frontier-Sweep (`inv_err=0.0ms`) + Contrastive Diff** | [`v32_configurable_objective_proof.json`](results/qwen4_35b_b300/v32_configurable_objective_proof.json) |
+| **Workload Objective & Audit** | Fixed single `B=8` Decode only | **Config-driven `decode` (single/multi-BS `GeoMean`), `prefill`, `joint` (`Prefill^w × Decode^(1-w)`), single-GPU mode & `eval.audit`** | [`v32_configurable_objective_proof.json`](results/qwen4_35b_b300/v32_configurable_objective_proof.json) |
+| **Core Footprint & Hardcodes** | 31 files / 6,575L + 8 env/HW hardcodes | **28 files / 6,179L, `0` personal path / GPU / model hardcodes** | [`tests/test_opencompiler_core.py`](tests/test_opencompiler_core.py) |
 
 ---
 
@@ -37,6 +38,10 @@ Full report: **[`docs/REPRODUCTION_REPORT.md`](docs/REPRODUCTION_REPORT.md)** ·
   - **Strict Lossless Verification**: `100%` Cold & Cached KV top-1 agreement, `100%` step-1 decode top-1 (`79.7%` 8-step exact token match), `0` Host Nodes across `4,499` CUDA graph kernel nodes, `1,185` weights + `21` KV pool tensors 100% pointer-invariant.
 - **v3.1 (`gen-16`) Post-Slimming Live B300 Proof** ([`v31_gen16_slim_proof.json`](results/qwen4_35b_b300/v31_gen16_slim_proof.json)):
   - Pure filesystem queue (`http_url=None`), auto-detected `sm_103a`, Fast C-ABI `bench_kernel` (`est_min_out_gbps=655.4 GB/s`, `100%` occupancy, `0` spill), Slow `noop` **`CV=0.0456%` / `drift=0.0059%`**, and `100%` valid warm replay of `c-9ea51a0dd8a0` (`CV=0.059%`, `drift=0.065%`, `Prefill=0.9671×`).
+- **v3.2 (`gen-20`) Configurable Objective & Held-Out Blind Audit** ([`v32_configurable_objective_proof.json`](results/qwen4_35b_b300/v32_configurable_objective_proof.json), [`v3_truth_audit_unseen_e2e.json`](results/qwen4_35b_b300/v3_truth_audit_unseen_e2e.json)):
+  - Live Fast phase/BS CUPTI separates pure Prefill (`phase='prefill', B=1` → top1 `_sparse_gqa_prefill`) from high-BS Decode (`phase='decode', B=32` → top1 MoE `swiGlu` BMM);
+  - Live Slow `objective={mode: "decode", batch_sizes: [1, 8, 32]}` scores `c-9ea51a0dd8a0` at **`1.4050×` `multi_bs_geomean`** (`B1=1.5409×, B8=1.5471×, B32=1.1633×`, `CV=0.108%`, `Prefill=0.9735×`);
+  - Unseen held-out Dec-14 variable-length blind audit (64 reqs, `1k–64k` chars, 0% overlap): **`1.3351×`** 13-cell Decode GeoMean (`B=1..64 × L=1k..16k`), `100%` Cold/Cached top-1, `82.0%` 8-step greedy decode match.
 - **v1 Baseline Reproduction (`v1-paper-repro` tag)**: M1 (`2.39s`/`4.83s` hot-reload vs `555.7s` cold start), M2 (`c-7261891776fd` `1.2081×`, `1.141×` 256-tok E2E TPS), and M3 (`4.29%` blind Cost Model Med `|RelErr|`, `100%` pairwise accuracy) all passed.
 
 ---

@@ -17,10 +17,12 @@ def build_worker_prompt(
     hardware_desc: str,
     sglang_source_root: str,
     budget_minutes: int,
+    objective_desc: str = "",
 ) -> str:
+    obj_line = f"\nObjective: {objective_desc}" if objective_desc else ""
     return f"""You are worker `{worker_id}` inside OpenCompiler (Together Compiler continual optimization loop).
 
-Goal: Make the forward pass of `{model_name}` on `{hardware_desc}` as fast as possible on real traffic while preserving strict numerical & KV-cache correctness.
+Goal: Make the forward pass of `{model_name}` on `{hardware_desc}` as fast as possible on real traffic while preserving strict numerical & KV-cache correctness.{obj_line}
 
 Hard Contract:
 1. Create a clean, modular candidate subdirectory in your workspace with `forward.py` defining `def build(context):` returning an object with `def forward(self, *args, **kwargs):` (and optional `close()`). Split custom kernels into sibling modules by operator family rather than giant monoliths so peers can cleanly compose wins.

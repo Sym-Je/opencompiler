@@ -176,6 +176,7 @@ class CompilerTools:
                 "worker": self.worker,
                 "target": self.config.get("target"),
                 "hardware": self.config.get("hardware", "single-GPU (Fast + Slow tiers)"),
+                "objective": self.config.get("objective") or {"mode": "decode"},
                 "tiers": {t: c.tier_status() for t, c in self.clients.items()},
                 "champions": self._champions_summary(),
                 "leaderboard": leaderboard,
@@ -256,10 +257,16 @@ class CompilerTools:
             return res
 
         if name == "profile_candidate":
-            tier = args.get("tier", "fast")
+            default_tier = "fast" if "fast" in self.clients else next(iter(self.clients))
+            tier = args.get("tier", default_tier)
             if tier not in self.clients:
                 raise ValueError(f"Unknown tier {tier!r}")
-            payload: dict[str, Any] = {"action": "profile_cupti", "worker": self.worker}
+            phase = str(args.get("phase", "decode")).lower()
+            if phase not in ("decode", "prefill"):
+                raise ValueError(f"Unsupported profile phase {phase!r}; expected 'decode' or 'prefill'")
+            payload: dict[str, Any] = {"action": "profile_cupti", "worker": self.worker, "phase": phase}
+            if args.get("batch_size") is not None:
+                payload["batch_size"] = int(args["batch_size"])
             if args.get("compare_to_candidate_id"):
                 payload["compare_to_candidate_id"] = checked_id(args["compare_to_candidate_id"])
             if args.get("candidate_id"):
@@ -275,34 +282,38 @@ class CompilerTools:
                 )
             res = self.clients[tier].submit(payload)
             res["tier"] = tier
+            res["phase"] = phase
             res["scored"] = False
             return res
 
         if name == "bench_kernel":
-            tier = args.get("tier", "fast")
-            if tier != "fast":
-                raise ValueError("bench_kernel runs exclusively on 'fast' tier to keep 'slow' isolated")
+            default_tier = "fast" if "fast" in self.clients else next(iter(self.clients))
+            tier = args.get("tier", default_tier)
+            if "fast" in self.clients and tier != "fast":
+                raise ValueError("bench_kernel runs exclusively on 'fast' tier when dual-tier is active")
+            if tier not in self.clients:
+                raise ValueError(f"Unknown tier {tier!r}")
             script_path = _inside(self.workspace, args["script_path"])
             if not script_path.is_file():
                 raise FileNotFoundError(f"Kernel benchmark script not found: {script_path}")
             src = script_path.read_text(encoding="utf-8")
             if len(src) > 256_000:
                 raise ValueError("Kernel benchmark script exceeds 256 KB limit")
-            res = self.clients["fast"].submit(
+            res = self.clients[tier].submit(
                 {"action": "bench_kernel", "script_source": src, "worker": self.worker}
             )
-            res["tier"] = "fast"
+            res["tier"] = tier
             res["scored"] = False
             return res
 
         if name == "experiment_result":
-            tier = args.get("tier", "fast")
+            tier = args.get("tier", "fast" if "fast" in self.clients else next(iter(self.clients)))
             if tier not in self.clients:
                 raise ValueError(f"Unknown tier {tier!r}")
             jid = checked_id(args["job_id"])
             raw = self.clients[tier].get_result(jid)
             if raw.get("kind") in ("finished", "failed"):
-                # Contrastive Critical-Path CUPTI Attribution: cache each finished profile by candidate_id
+                # Contrastive Critical-Path CUPTI Attribution: cache profiles keyed by (candidate, phase, bs)
                 # and automatically compute operator-level `delta_critical_ms` vs Slow Champion or Baseline!
                 res_obj = raw.get("result") or {}
                 if raw.get("ok") and res_obj.get("action") == "profile_cupti" and isinstance(res_obj.get("profile"), dict):
@@ -310,17 +321,20 @@ class CompilerTools:
                     prof_dir.mkdir(parents=True, exist_ok=True)
                     pl = raw.get("payload") or {}
                     cid_key = str(pl.get("candidate_id") or "baseline")
-                    atomic_json(prof_dir / f"{cid_key}.json", res_obj["profile"])
+                    p_phase = str(pl.get("phase") or "decode").lower()
+                    p_bs = pl.get("batch_size")
+                    suffix = "" if (p_phase == "decode" and p_bs is None) else f"__{p_phase}__b{p_bs or 'default'}"
+                    atomic_json(prof_dir / f"{cid_key}{suffix}.json", res_obj["profile"])
                     ref_cid = pl.get("compare_to_candidate_id")
                     if not ref_cid:
                         champ_cid = (self._champions_summary().get("slow") or {}).get("candidate_id")
-                        if champ_cid and champ_cid != cid_key and (prof_dir / f"{champ_cid}.json").is_file():
+                        if champ_cid and champ_cid != cid_key and (prof_dir / f"{champ_cid}{suffix}.json").is_file():
                             ref_cid = champ_cid
-                        elif cid_key != "baseline" and (prof_dir / "baseline.json").is_file():
+                        elif cid_key != "baseline" and (prof_dir / f"baseline{suffix}.json").is_file():
                             ref_cid = "baseline"
-                    if ref_cid and ref_cid != cid_key and (prof_dir / f"{ref_cid}.json").is_file():
+                    if ref_cid and ref_cid != cid_key and (prof_dir / f"{ref_cid}{suffix}.json").is_file():
                         try:
-                            ref_prof = json.loads((prof_dir / f"{ref_cid}.json").read_text(encoding="utf-8"))
+                            ref_prof = json.loads((prof_dir / f"{ref_cid}{suffix}.json").read_text(encoding="utf-8"))
                             res_obj["diff_vs_ref"] = {
                                 "ref_candidate_id": ref_cid,
                                 **diff_critical_path_profiles(ref_prof, res_obj["profile"]),
@@ -382,23 +396,26 @@ def tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "profile_candidate",
-            "description": "Run an unscored Frontier-Sweep Critical-Path CUPTI breakdown on real inputs (use tier='fast'; reports critical_adds_ms, hidden_pct, and gap_before_ms).",
+            "description": "Run an unscored Frontier-Sweep Critical-Path CUPTI breakdown on real inputs (use tier='fast'; optionally set phase='prefill'|'decode' and batch_size). Auto-computes contrastive diff vs Slow Champion/Baseline.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "candidate_id": {"type": "string"},
                     "tier": {"type": "string", "enum": ["fast", "slow"]},
+                    "phase": {"type": "string", "enum": ["decode", "prefill"]},
+                    "batch_size": {"type": "integer", "minimum": 1},
+                    "compare_to_candidate_id": {"type": "string"},
                 },
             },
         },
         {
             "name": "bench_kernel",
-            "description": "Run a ~1-2s isolated cold-L2 ABBA micro-benchmark + PyTorch reference accuracy check for a single CUDA/CuTeDSL/Triton kernel on 'fast' GPU without reloading the model. Script must define `def build_benchmark(context):` returning `{ref_fn, cand_fn, ...}`.",
+            "description": "Run a ~1-2s isolated cold-L2 ABBA micro-benchmark + PyTorch reference accuracy check + Zero-Priv Hardware Microscope for a single CUDA/CuTeDSL/Triton kernel without reloading the model. Script must define `def build_benchmark(context):` returning `{ref_fn, cand_fn, ...}`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "script_path": {"type": "string", "description": "Relative path inside workspace to Python kernel benchmark script"},
-                    "tier": {"type": "string", "enum": ["fast"]},
+                    "tier": {"type": "string", "enum": ["fast", "slow"]},
                 },
                 "required": ["script_path"],
             },
