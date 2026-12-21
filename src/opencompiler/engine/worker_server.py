@@ -20,6 +20,7 @@ import fcntl
 import http.server
 import inspect
 import json
+import math
 import os
 import socket
 import socketserver
@@ -182,6 +183,8 @@ class PersistentTierWorker:
         self._calibrated_slow_kv_thresholds: dict[str, Any] | None = None
         self._calibrated_decode_thresholds: dict[str, float] = {}
         self._calibration_report: dict[str, Any] = {}
+        self._baseline_multi_bs_ms: dict[int, float] = {}
+        self._best_slow_speedup: float = 1.0
         # Isolate CUPTI profiling to Fast Tier by default so Slow Tier's CUDA context
         # remains 100% uncontaminated for pure timing!
         self._cupti_contaminated = False
@@ -246,6 +249,35 @@ class PersistentTierWorker:
         # Self-calibrate model-agnostic numerical noise floor & cache untouched baseline probes once!
         self._calibrate_baseline_gates()
         self._warmed_up = True
+
+    @staticmethod
+    def _extract_extend_ms(meta: dict[str, Any] | None) -> float:
+        buckets = (meta or {}).get("gpu_buckets") or {}
+        total_ms = 0.0
+        for k, v in buckets.items():
+            if str(k).startswith("extend/"):
+                total_ms += float(v.get("total_s", 0.0)) * 1000.0
+        return total_ms
+
+    def _measure_multi_bs_raw(self, batch_sizes: tuple[int, ...] = (1, 8, 16, 32)) -> dict[int, float]:
+        """Run a fast ~6s multi-concurrency decode snapshot on real prompt text (model-agnostic)."""
+        out: dict[int, float] = {}
+        if not self.prompts:
+            return out
+        seed_text = self.prompts[0]
+        target_chars = 16384  # ~4096 tokens
+        base_p = (seed_text * ((target_chars // max(1, len(seed_text))) + 2))[:target_chars]
+        self._set_token_lock("off")
+        for bs in batch_sizes:
+            batch_prompts = [f"[mbs-{i}] " + base_p for i in range(bs)]
+            # 1 short warmup + 2 timed reps at max_new_tokens=16 (~1.2s per BS)
+            self.backend.run_workload_sample(batch_prompts, max_new_tokens=4, collect_logits=False)
+            ms_vals = []
+            for _ in range(2):
+                r = self.backend.run_workload_sample(batch_prompts, max_new_tokens=16, collect_logits=False)
+                ms_vals.append(float(r["median_step_ms"]))
+            out[int(bs)] = round(statistics.median(ms_vals), 4)
+        return out
 
     def _calibrate_baseline_gates(self) -> None:
         """Measure untouched baseline self-consistency (run A vs run B) to auto-calibrate
@@ -328,6 +360,13 @@ class PersistentTierWorker:
                             "baseline_noise_match_rate": base_match,
                             "thresholds": dict(self._calibrated_decode_thresholds),
                         }
+                # Cache baseline multi-concurrency decode snapshot once on Slow for champion checks
+                try:
+                    self._baseline_multi_bs_ms = self._measure_multi_bs_raw((1, 8, 16, 32))
+                    if self._baseline_multi_bs_ms:
+                        self._calibration_report["slow_multi_bs_baseline_ms"] = dict(self._baseline_multi_bs_ms)
+                except Exception:
+                    self._baseline_multi_bs_ms = {}
         except Exception:
             pass
 
@@ -554,8 +593,37 @@ class PersistentTierWorker:
                             kv_gate["passed"] = bool(kv_gate["passed"] and kv_gate["hidden_state_check"]["passed"])
 
                         # Only spend GPU timing reps if numerical & KV gates PASSED!
+                        cand_multi_bs: dict[str, Any] | None = None
                         if kv_gate["passed"]:
                             cand_ms, _, cand_meta = self._measure_arm(collect_logits=False)
+                            # Champion-triggered multi-BS generalization snapshot on idle Slow Tier
+                            # (runs ONLY when candidate beats or sits within 0.5% of current Slow best!)
+                            if (
+                                self.tier == "slow"
+                                and self._baseline_multi_bs_ms
+                                and cand_ms
+                                and (b0_med / max(1e-9, statistics.median(cand_ms))) >= (self._best_slow_speedup - 0.005)
+                            ):
+                                try:
+                                    c_mbs = self._measure_multi_bs_raw((1, 8, 16, 32))
+                                    ratios = {}
+                                    vals_for_geo = []
+                                    for bs, b_ms in sorted(self._baseline_multi_bs_ms.items()):
+                                        c_ms = c_mbs.get(bs)
+                                        if c_ms and c_ms > 0 and b_ms > 0:
+                                            sp_bs = b_ms / c_ms
+                                            ratios[f"B{bs}"] = round(sp_bs, 4)
+                                            vals_for_geo.append(sp_bs)
+                                    if vals_for_geo:
+                                        geo = math.exp(sum(math.log(v) for v in vals_for_geo) / len(vals_for_geo))
+                                        cand_multi_bs = {
+                                            "speedups": ratios,
+                                            "geomean": round(geo, 4),
+                                            "candidate_ms": {f"B{k}": v for k, v in sorted(c_mbs.items())},
+                                            "baseline_ms": {f"B{k}": v for k, v in sorted(self._baseline_multi_bs_ms.items())},
+                                        }
+                                except Exception:
+                                    cand_multi_bs = None
                     finally:
                         restore_info = self.backend.restore_baseline()
 
@@ -595,7 +663,32 @@ class PersistentTierWorker:
                             b1 = b1_retry
                             aba = aba_retry
 
-                    passed = bool(aba["valid"] and kv_gate["passed"] and not baseline_anchor["contaminated"])
+                    # Dual-phase Prefill (extend) non-regression guard (zero extra GPU time!)
+                    base_ext_ms = self._extract_extend_ms(b0_meta)
+                    cand_ext_ms = self._extract_extend_ms(cand_meta)
+                    prefill_guard: dict[str, Any]
+                    if base_ext_ms >= 5.0 and cand_ext_ms > 0.0:
+                        pf_sp = base_ext_ms / cand_ext_ms
+                        # Enforce >= 0.95x on Slow so optimizing Decode cannot secretly tank Prefill
+                        pf_ok = (pf_sp >= 0.95) if self.tier == "slow" else True
+                        prefill_guard = {
+                            "baseline_ms": round(base_ext_ms, 3),
+                            "candidate_ms": round(cand_ext_ms, 3),
+                            "speedup": round(pf_sp, 4),
+                            "passed": pf_ok,
+                            "min_speedup": 0.95 if self.tier == "slow" else None,
+                        }
+                    else:
+                        prefill_guard = {"passed": True, "skipped": True}
+
+                    passed = bool(
+                        aba["valid"]
+                        and kv_gate["passed"]
+                        and prefill_guard["passed"]
+                        and not baseline_anchor["contaminated"]
+                    )
+                    if passed and self.tier == "slow" and aba["speedup"] > self._best_slow_speedup:
+                        self._best_slow_speedup = float(aba["speedup"])
                     return passed, {
                         "action": action,
                         "tier": self.tier,
@@ -604,6 +697,8 @@ class PersistentTierWorker:
                         "swap": swap_info,
                         "restore": restore_info,
                         "paired_aba": aba,
+                        "prefill": prefill_guard,
+                        "multi_bs": cand_multi_bs,
                         "kv_verification": kv_gate,
                         "baseline_anchor": baseline_anchor,
                         "calibration": self._calibration_report or None,

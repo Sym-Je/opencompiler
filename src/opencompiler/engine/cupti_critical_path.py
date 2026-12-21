@@ -97,3 +97,60 @@ def compute_critical_path_attribution(
         "invariant_err_us": round(abs((total_adds_us + total_gap_us) - span_us), 4),
         "kernels": kernels,
     }
+
+
+def diff_critical_path_profiles(
+    ref_profile: dict[str, Any],
+    cand_profile: dict[str, Any],
+    *,
+    top_wins: int = 8,
+    top_regressions: int = 5,
+) -> dict[str, Any]:
+    """Compute operator-level contrastive critical-path delta (`cand - ref`).
+
+    Negative `delta_critical_ms` = real critical-path speedup; positive = regression!
+    Zero bookkeeping required, 100% model-agnostic.
+    """
+    ref_map = {str(k["name"]): k for k in (ref_profile.get("kernels") or []) if "name" in k}
+    cand_map = {str(k["name"]): k for k in (cand_profile.get("kernels") or []) if "name" in k}
+    all_names = sorted(set(ref_map.keys()) | set(cand_map.keys()))
+
+    deltas: list[dict[str, Any]] = []
+    for name in all_names:
+        r = ref_map.get(name) or {}
+        c = cand_map.get(name) or {}
+        r_crit = float(r.get("critical_adds_ms", 0.0))
+        c_crit = float(c.get("critical_adds_ms", 0.0))
+        d_crit = c_crit - r_crit
+        if abs(d_crit) < 1e-4:
+            continue
+        deltas.append(
+            {
+                "name": name,
+                "ref_critical_ms": round(r_crit, 4),
+                "cand_critical_ms": round(c_crit, 4),
+                "delta_critical_ms": round(d_crit, 4),
+                "ref_calls": int(r.get("calls", 0)),
+                "cand_calls": int(c.get("calls", 0)),
+            }
+        )
+
+    wins = sorted([d for d in deltas if d["delta_critical_ms"] < 0], key=lambda x: x["delta_critical_ms"])[:top_wins]
+    regs = sorted(
+        [d for d in deltas if d["delta_critical_ms"] > 0], key=lambda x: x["delta_critical_ms"], reverse=True
+    )[:top_regressions]
+
+    d_span = float(cand_profile.get("total_span_ms", 0.0)) - float(ref_profile.get("total_span_ms", 0.0))
+    d_crit = float(cand_profile.get("critical_kernel_ms", 0.0)) - float(ref_profile.get("critical_kernel_ms", 0.0))
+    d_gap = float(cand_profile.get("total_gap_ms", 0.0)) - float(ref_profile.get("total_gap_ms", 0.0))
+    d_ovl = float(cand_profile.get("overlap_saved_ms", 0.0)) - float(ref_profile.get("overlap_saved_ms", 0.0))
+
+    return {
+        "delta_span_ms": round(d_span, 3),
+        "delta_critical_kernel_ms": round(d_crit, 3),
+        "delta_gap_ms": round(d_gap, 3),
+        "delta_overlap_saved_ms": round(d_ovl, 3),
+        "invariant_err_ms": round(abs((d_crit + d_gap) - d_span), 4),
+        "top_wins": wins,
+        "top_regressions": regs,
+    }

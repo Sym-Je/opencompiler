@@ -560,6 +560,67 @@ class TestOpenCompilerCore(unittest.TestCase):
             t.join(timeout=2.0)
             self.assertGreaterEqual(max_concurrent, 2)
 
+    def test_v3_microscope_cupti_diff_and_prefill_guard(self) -> None:
+        from opencompiler.engine.cupti_critical_path import (
+            compute_critical_path_attribution,
+            diff_critical_path_profiles,
+        )
+        from opencompiler.engine.jit_cas import audit_ptxas_log
+        from opencompiler.engine.worker_server import MockEngineBackend, PersistentTierWorker
+
+        # 1. Contrastive CUPTI diff invariant
+        ref_p = compute_critical_path_attribution([(0.0, 50.0, "moe"), (55.0, 75.0, "attn")])
+        cand_p = compute_critical_path_attribution([(0.0, 35.0, "moe"), (38.0, 62.0, "attn")])
+        diff = diff_critical_path_profiles(ref_p, cand_p)
+        self.assertLess(diff["invariant_err_ms"], 1e-3)
+        self.assertEqual(diff["top_wins"][0]["name"], "moe")
+        self.assertLess(diff["top_wins"][0]["delta_critical_ms"], 0.0)
+        self.assertEqual(diff["top_regressions"][0]["name"], "attn")
+        self.assertGreater(diff["top_regressions"][0]["delta_critical_ms"], 0.0)
+
+        # 2. ptxas occupancy & limiter audit
+        log_reg = (
+            "ptxas info    : Compiling entry function '_Z3foo' for 'sm_103a'\n"
+            "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"
+            "ptxas info    : Used 128 registers, 4096 bytes smem\n"
+        )
+        rep = audit_ptxas_log(log_reg, expected_arch="sm_103a")
+        self.assertTrue(rep["ok"])
+        k0 = rep["kernels"][0]
+        self.assertEqual(k0["smem_bytes"], 4096)
+        self.assertEqual(k0["limiter"], "registers")
+        self.assertLessEqual(k0["theoretical_occupancy_pct"], 25.0)
+
+        # 3. Slow Prefill non-regression guard rejects >5% extend regression
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            cand_dir = tdp / "slow_prefill_cand"
+            cand_dir.mkdir()
+            (cand_dir / "forward.py").write_text(
+                "def build(ctx):\n"
+                "    class _C:\n"
+                "        def forward(self, *a, **kw):\n"
+                "            return ctx.baseline_forward(*a, **kw)\n"
+                "    return _C()\n",
+                encoding="utf-8",
+            )
+            mb = MockEngineBackend(tier="slow")
+            orig_sample = mb.run_workload_sample
+
+            def _prefill_regressing_sample(prompts, *, max_new_tokens=32, collect_logits=False):
+                out = orig_sample(prompts, max_new_tokens=max_new_tokens, collect_logits=collect_logits)
+                if not collect_logits:
+                    ext_s = 0.25 if mb.active_candidate != "baseline" else 0.20
+                    out["gpu_buckets"] = {"extend/8/256": {"n": 1, "total_s": ext_s, "mean_ms": ext_s * 1000.0}}
+                return out
+
+            mb.run_workload_sample = _prefill_regressing_sample  # type: ignore[method-assign]
+            w = PersistentTierWorker(tdp / "rt", "slow", mb, ["p1", "p2"], repetitions=3)
+            ok, res = w.execute_job({"action": "evaluate_candidate", "candidate_id": "c-pfreg", "bundle_dir": str(cand_dir)})
+            self.assertFalse(ok)
+            self.assertFalse(res["prefill"]["passed"])
+            self.assertAlmostEqual(res["prefill"]["speedup"], 0.8, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

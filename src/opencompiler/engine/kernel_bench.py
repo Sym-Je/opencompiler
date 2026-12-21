@@ -161,6 +161,7 @@ def run_isolated_kernel_bench(
     gpu_lock = _YieldableGpuLock(gpu_lock_path)
     gpu_lock.acquire()
     compile_s_accum = 0.0
+    compile_audits: list[dict[str, Any]] = []
     try:
         import torch
         from .jit_cas import resolve_cuda_arch
@@ -175,6 +176,17 @@ def run_isolated_kernel_bench(
             with gpu_lock.yielded():
                 res = compile_cuda_cas(*args, **kwargs)
             compile_s_accum += time.monotonic() - tc0
+            if isinstance(res, tuple) and len(res) == 2 and isinstance(res[1], dict):
+                aud = res[1].get("audit")
+                if isinstance(aud, dict):
+                    compile_audits.append(
+                        {
+                            "digest": res[1].get("digest"),
+                            "cache_hit": res[1].get("cache_hit"),
+                            "ptxas": aud.get("ptxas"),
+                            "sass_mix": aud.get("sass_mix"),
+                        }
+                    )
             return res
 
         def _yielding_compile_cuda_raw(*args: Any, **kwargs: Any):
@@ -184,6 +196,18 @@ def run_isolated_kernel_bench(
             with gpu_lock.yielded():
                 res = compile_cuda_raw_cas(*args, **kwargs)
             compile_s_accum += time.monotonic() - tc0
+            if isinstance(res, tuple) and len(res) == 2 and isinstance(res[1], dict):
+                aud = res[1].get("audit")
+                if isinstance(aud, dict):
+                    compile_audits.append(
+                        {
+                            "digest": res[1].get("digest"),
+                            "cache_hit": res[1].get("cache_hit"),
+                            "cabi": True,
+                            "ptxas": aud.get("ptxas"),
+                            "sass_mix": aud.get("sass_mix"),
+                        }
+                    )
             return res
 
         mod_name = f"_opencompiler_kbench_{uuid.uuid4().hex[:12]}"
@@ -258,6 +282,27 @@ def run_isolated_kernel_bench(
                 cand_us.append(_time_one(cand_fn))
                 cand_us.append(_time_one(cand_fn))
                 ref_us.append(_time_one(ref_fn))
+
+            # Zero-privilege Hardware Microscope: quick Warm-L2 pass (~0.1s) reveals whether
+            # kernel is HBM-bandwidth-bound (cold/warm > 1.5) vs compute/latency-bound (≈ 1.0)!
+            warm_ref_us: list[float] = []
+            warm_cand_us: list[float] = []
+            if device.type == "cuda" and l2_mb > 0:
+                def _time_warm(fn: Any) -> float:
+                    s = torch.cuda.Event(enable_timing=True)
+                    e = torch.cuda.Event(enable_timing=True)
+                    s.record()
+                    fn()
+                    e.record()
+                    e.synchronize()
+                    return float(s.elapsed_time(e)) * 1000.0
+
+                for _ in range(3):
+                    ref_fn()
+                    cand_fn()
+                for _ in range(6):
+                    warm_ref_us.append(_time_warm(ref_fn))
+                    warm_cand_us.append(_time_warm(cand_fn))
         t_gpu_s = time.monotonic() - t_gpu0
     finally:
         gpu_lock.close()
@@ -265,12 +310,31 @@ def run_isolated_kernel_bench(
     ref_med = statistics.median(ref_us)
     cand_med = statistics.median(cand_us)
     speedup = ref_med / max(1e-9, cand_med)
+    microscope: dict[str, Any] = {}
+    if warm_cand_us and warm_ref_us:
+        w_ref = statistics.median(warm_ref_us)
+        w_cand = statistics.median(warm_cand_us)
+        c2w_cand = cand_med / max(1e-9, w_cand)
+        microscope["warm_ref_median_us"] = round(w_ref, 3)
+        microscope["warm_cand_median_us"] = round(w_cand, 3)
+        microscope["warm_speedup"] = round(w_ref / max(1e-9, w_cand), 4)
+        microscope["cand_cold_to_warm_ratio"] = round(c2w_cand, 3)
+        microscope["regime_hint"] = (
+            "hbm_bandwidth_bound" if c2w_cand >= 1.45 else ("mixed_l2_compute" if c2w_cand >= 1.15 else "compute_or_latency_bound")
+        )
+    bytes_moved = spec.get("bytes_moved")
+    if isinstance(bytes_moved, (int, float)) and bytes_moved > 0:
+        microscope["cand_hbm_gbps"] = round(float(bytes_moved) / (max(1e-9, cand_med) * 1e3), 1)
+        microscope["ref_hbm_gbps"] = round(float(bytes_moved) / (max(1e-9, ref_med) * 1e3), 1)
+    if compile_audits:
+        microscope["compile_audits"] = compile_audits[-4:]
     return {
         "ok": bool(acc["passed"]),
         "accuracy": acc,
         "ref_median_us": round(ref_med, 3),
         "cand_median_us": round(cand_med, 3),
         "speedup": round(speedup, 4),
+        "microscope": microscope or None,
         "iters": len(ref_us),
         "l2_evict_mb": l2_mb,
         "compile_build_s": round(compile_s_accum, 4),

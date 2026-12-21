@@ -34,6 +34,89 @@ _RAW_CDLL_CACHE: dict[str, ctypes.CDLL] = {}
 _PTXAS_FUNC_RE = re.compile(r"Compiling entry function '([^']+)' for '([^']+)'")
 _PTXAS_STACK_RE = re.compile(r"(\d+)\s+bytes\s+stack\s+frame,\s+(\d+)\s+bytes\s+spill\s+stores,\s+(\d+)\s+bytes\s+spill\s+loads")
 _PTXAS_REG_RE = re.compile(r"Used\s+(\d+)\s+registers")
+_PTXAS_SMEM_RE = re.compile(r"(\d+)\s+bytes\s+smem")
+
+
+def _estimate_occupancy(registers: int, smem_bytes: int, *, block_threads: int = 256) -> dict[str, Any]:
+    """Estimate theoretical SM occupancy % & primary limiter (register vs smem) with zero privileges."""
+    max_threads_sm = 2048
+    max_regs_sm = 65536
+    max_smem_sm = 233472  # Default Hopper/Blackwell 228 KiB/SM; overridden by live device props if available
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            max_threads_sm = int(getattr(props, "max_threads_per_multi_processor", max_threads_sm) or max_threads_sm)
+            max_regs_sm = int(getattr(props, "regs_per_multiprocessor", max_regs_sm) or max_regs_sm)
+            max_smem_sm = int(
+                getattr(props, "shared_memory_per_multiprocessor", max_smem_sm) or max_smem_sm
+            )
+    except Exception:
+        pass
+    # Round registers per warp up to 256-register allocation granularity (standard NVIDIA architecture rule)
+    warps_per_block = max(1, (block_threads + 31) // 32)
+    regs_per_warp = ((max(1, registers) * 32 + 255) // 256) * 256
+    max_warps_by_regs = max_regs_sm // max(1, regs_per_warp)
+    blocks_by_regs = max_warps_by_regs // warps_per_block
+    blocks_by_threads = max_threads_sm // block_threads
+    blocks_by_smem = (max_smem_sm // smem_bytes) if smem_bytes > 0 else blocks_by_threads
+    active_blocks = max(0, min(blocks_by_regs, blocks_by_threads, blocks_by_smem))
+    occ_pct = round(min(100.0, (active_blocks * block_threads) / max(1, max_threads_sm) * 100.0), 1)
+    if blocks_by_regs <= blocks_by_smem and blocks_by_regs < blocks_by_threads:
+        limiter = "registers"
+    elif blocks_by_smem < blocks_by_threads:
+        limiter = "smem"
+    else:
+        limiter = "none"
+    return {"theoretical_occupancy_pct": occ_pct, "limiter": limiter, "ref_block_threads": block_threads}
+
+
+def audit_sass_mix(so_path: Path) -> dict[str, Any]:
+    """Zero-privilege static SASS instruction mix via `cuobjdump --dump-sass` (pure CPU)."""
+    cuobjdump = shutil.which("cuobjdump") or "/usr/local/cuda/bin/cuobjdump"
+    if not Path(cuobjdump).is_file() or not so_path.is_file():
+        return {"skipped": True}
+    try:
+        proc = subprocess.run(
+            [cuobjdump, "--dump-sass", str(so_path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return {"skipped": True}
+        counts = {"mma_tensor": 0, "async_copy": 0, "global_mem": 0, "shared_mem": 0, "barrier": 0, "fp_alu": 0, "total_insns": 0}
+        for line in proc.stdout.splitlines():
+            # SASS lines look like: /*0040*/  HMMA.16816.BF16 ...
+            if "/*" not in line or "*/" not in line:
+                continue
+            body = line.split("*/", 1)[1].strip()
+            if not body:
+                continue
+            if body.startswith("@"):
+                parts = body.split(None, 1)
+                body = parts[1] if len(parts) > 1 else ""
+            op = (body.split(None, 1)[0] if body else "").upper()
+            if not op:
+                continue
+            counts["total_insns"] += 1
+            if op.startswith(("HMMA", "UTCMMA", "UMMA", "GMMA", "WGMMA", "QSPC", "MMA")):
+                counts["mma_tensor"] += 1
+            elif op.startswith(("LDGSTS", "UTMALDG", "UTMASTG", "CP.ASYNC", "SYNCS")):
+                counts["async_copy"] += 1
+            elif op.startswith(("LDG", "STG", "ATOMG", "REDG")):
+                counts["global_mem"] += 1
+            elif op.startswith(("LDS", "STS", "LDSM", "STSM", "ATOMS")):
+                counts["shared_mem"] += 1
+            elif op.startswith(("BAR", "DEPBAR", "MEMBAR", "ELECT", "WARPSYNC")):
+                counts["barrier"] += 1
+            elif op.startswith(("FFMA", "FMUL", "FADD", "HFMA", "HMUL", "HADD", "MUFU")):
+                counts["fp_alu"] += 1
+        return {"skipped": False, **counts}
+    except Exception:
+        return {"skipped": True}
 
 
 def resolve_cuda_arch(arch: str | None = None) -> str:
@@ -72,6 +155,7 @@ def audit_ptxas_log(
                 "function": m_fn.group(1),
                 "arch": m_fn.group(2),
                 "registers": 0,
+                "smem_bytes": 0,
                 "stack_bytes": 0,
                 "spill_stores": 0,
                 "spill_loads": 0,
@@ -87,6 +171,9 @@ def audit_ptxas_log(
         m_reg = _PTXAS_REG_RE.search(line)
         if m_reg:
             current["registers"] = int(m_reg.group(1))
+        m_sm = _PTXAS_SMEM_RE.search(line)
+        if m_sm:
+            current["smem_bytes"] = int(m_sm.group(1))
     if current is not None:
         kernels.append(current)
 
@@ -97,6 +184,7 @@ def audit_ptxas_log(
         max_regs = max(max_regs, k["registers"])
         spills = k["stack_bytes"] + k["spill_stores"] + k["spill_loads"]
         total_spill_bytes += spills
+        k.update(_estimate_occupancy(k["registers"], k.get("smem_bytes", 0)))
         if not allow_spills and spills > 0:
             violations.append(
                 f"{k['function']}: stack={k['stack_bytes']}B spill_st={k['spill_stores']}B spill_ld={k['spill_loads']}B"
@@ -253,7 +341,8 @@ def compile_cuda_cas(
         log_text = log_file.read_text(encoding="utf-8", errors="replace")
         ptxas_rep = audit_ptxas_log(log_text, expected_arch=target_arch, allow_spills=allow_spills)
         sym_rep = audit_shared_object_symbols(built_so)
-        audit = {"ptxas": ptxas_rep, "symbols": sym_rep, "arch": target_arch, "digest": digest}
+        sass_rep = audit_sass_mix(built_so)
+        audit = {"ptxas": ptxas_rep, "symbols": sym_rep, "sass_mix": sass_rep, "arch": target_arch, "digest": digest}
 
         if not ptxas_rep["ok"]:
             raise RuntimeError(f"ptxas 0-spill/arch audit failed: {ptxas_rep['violations']}")
@@ -370,7 +459,8 @@ def compile_cuda_raw_cas(
 
         ptxas_rep = audit_ptxas_log(log_text, expected_arch=target_arch, allow_spills=allow_spills)
         sym_rep = audit_shared_object_symbols(built_so)
-        audit = {"ptxas": ptxas_rep, "symbols": sym_rep, "arch": target_arch, "digest": digest, "cabi": True}
+        sass_rep = audit_sass_mix(built_so)
+        audit = {"ptxas": ptxas_rep, "symbols": sym_rep, "sass_mix": sass_rep, "arch": target_arch, "digest": digest, "cabi": True}
 
         if not ptxas_rep["ok"]:
             raise RuntimeError(f"ptxas 0-spill/arch audit failed: {ptxas_rep['violations']}")

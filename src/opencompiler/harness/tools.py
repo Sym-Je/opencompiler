@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from ..engine.artifacts import atomic_json, checked_id, publish_bundle, read_bundle
+from ..engine.cupti_critical_path import diff_critical_path_profiles
 from ..engine.queue_transport import DualChannelClient, TierRegistry
 from .board import SharedBoard
 
@@ -124,21 +125,32 @@ class CompilerTools:
                     if row.get("ok") and res.get("valid") and isinstance(sp, (int, float)):
                         prev = best_by_cid.get(cid)
                         if prev is None or float(sp) > prev["speedup"]:
-                            best_by_cid[cid] = {
+                            pf = res.get("prefill") or {}
+                            mbs = res.get("multi_bs") or {}
+                            entry: dict[str, Any] = {
                                 "candidate_id": cid,
                                 "speedup": round(float(sp), 4),
                                 "baseline_ms": round(float(aba.get("baseline_median_ms", 0.0)), 4),
                                 "candidate_ms": round(float(aba.get("candidate_median_ms", 0.0)), 4),
                                 "summary": self._candidate_one_liner(cid),
                             }
+                            if isinstance(pf.get("speedup"), (int, float)):
+                                entry["prefill_speedup"] = round(float(pf["speedup"]), 4)
+                            if mbs.get("speedups"):
+                                entry["multi_bs"] = mbs["speedups"]
+                                entry["multi_bs_geomean"] = mbs.get("geomean")
+                            best_by_cid[cid] = entry
                     elif tier == "slow":
                         kv = res.get("kv_verification") or {}
+                        pf = res.get("prefill") or {}
                         reason = str(res.get("error") or "")
                         if not reason:
                             if kv.get("passed") is False:
                                 c_cos = (kv.get("cold_check") or {}).get("min_cosine")
                                 k_cos = (kv.get("cached_prefix_check") or {}).get("min_cosine")
                                 reason = f"KV_FAIL(cold_cos={c_cos}, cached_cos={k_cos})"
+                            elif pf.get("passed") is False:
+                                reason = f"PREFILL_REGRESSION(prefill_sp={pf.get('speedup')}x < 0.95x)"
                             elif aba.get("valid") is False:
                                 reason = f"ABA_NOISE(cv={aba.get('max_cv_pct')}, drift={aba.get('drift_pct')})"
                         slow_rejects.append(
@@ -248,6 +260,8 @@ class CompilerTools:
             if tier not in self.clients:
                 raise ValueError(f"Unknown tier {tier!r}")
             payload: dict[str, Any] = {"action": "profile_cupti", "worker": self.worker}
+            if args.get("compare_to_candidate_id"):
+                payload["compare_to_candidate_id"] = checked_id(args["compare_to_candidate_id"])
             if args.get("candidate_id"):
                 cid = checked_id(args["candidate_id"])
                 bundle_dir = self.published_dir / cid
@@ -288,6 +302,31 @@ class CompilerTools:
             jid = checked_id(args["job_id"])
             raw = self.clients[tier].get_result(jid)
             if raw.get("kind") in ("finished", "failed"):
+                # Contrastive Critical-Path CUPTI Attribution: cache each finished profile by candidate_id
+                # and automatically compute operator-level `delta_critical_ms` vs Slow Champion or Baseline!
+                res_obj = raw.get("result") or {}
+                if raw.get("ok") and res_obj.get("action") == "profile_cupti" and isinstance(res_obj.get("profile"), dict):
+                    prof_dir = self.measurements_dir / "profiles"
+                    prof_dir.mkdir(parents=True, exist_ok=True)
+                    pl = raw.get("payload") or {}
+                    cid_key = str(pl.get("candidate_id") or "baseline")
+                    atomic_json(prof_dir / f"{cid_key}.json", res_obj["profile"])
+                    ref_cid = pl.get("compare_to_candidate_id")
+                    if not ref_cid:
+                        champ_cid = (self._champions_summary().get("slow") or {}).get("candidate_id")
+                        if champ_cid and champ_cid != cid_key and (prof_dir / f"{champ_cid}.json").is_file():
+                            ref_cid = champ_cid
+                        elif cid_key != "baseline" and (prof_dir / "baseline.json").is_file():
+                            ref_cid = "baseline"
+                    if ref_cid and ref_cid != cid_key and (prof_dir / f"{ref_cid}.json").is_file():
+                        try:
+                            ref_prof = json.loads((prof_dir / f"{ref_cid}.json").read_text(encoding="utf-8"))
+                            res_obj["diff_vs_ref"] = {
+                                "ref_candidate_id": ref_cid,
+                                **diff_critical_path_profiles(ref_prof, res_obj["profile"]),
+                            }
+                        except Exception:
+                            pass
                 tdir = self.measurements_dir / tier
                 tdir.mkdir(parents=True, exist_ok=True)
                 rpath = tdir / f"{jid}.json"
