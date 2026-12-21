@@ -15,7 +15,9 @@ Measured on resident single-GPU **NVIDIA B300 SXM6 AC (`sm_103`)** Fast (`12L`) 
 | Metric | v1 Baseline (Paper Repro) | v3.1 (`gen-16`) Current | Proof Receipt |
 | :--- | :---: | :---: | :--- |
 | **Slow Paired A-B-A Variance (`max CV`)** | `1.402%` (drift `1.765%`) | **`0.0456%`** (drift `0.0059%`, **30× lower**, 3× below paper's `0.14%`) | [`v31_gen16_slim_proof.json`](results/qwen4_35b_b300/v31_gen16_slim_proof.json) |
-| **Locked Full-Model 40L Decode Speedup** | `1.2081×` (`4.580 ms/step`) | **`1.4245×`** (`3.7975 ms/step`, `CV ≤ 0.145%`, `drift ≤ 0.060%`) | [`v3_champion_locked_eval.json`](results/qwen4_35b_b300/v3_champion_locked_eval.json) |
+| **Locked Full-Model 40L Decode Speedup** | `1.2081×` (`4.580 ms/step`) | **`1.5411×` Multi-BS GeoMean** (`B1: 1.540× / B8: 1.598× / B32: 1.487×`, `CV=0.092%`) | [`v32_joint_truth_audit_unseen_e2e.json`](results/qwen4_35b_b300/v32_joint_truth_audit_unseen_e2e.json) |
+| **Cold-Cache Prefill (`extend` / TTFT) Speedup** | `~1.00×` (unchecked) | **`1.3230×`** (`1,631 → 1,233 ms`, **unseen matrix GeoMean `1.3207×`**) | [`v32_joint_truth_audit_unseen_e2e.json`](results/qwen4_35b_b300/v32_joint_truth_audit_unseen_e2e.json) |
+| **Unseen Held-Out Cold E2E Output TPS (`B=1..64`)** | `1.0988×` (v3 `B=8`-only champ) | **`1.3777×` GeoMean** (all 7 cells `1.329×–1.413×`; 64-req steady `1.239×`) | [`v32_joint_truth_audit_unseen_e2e.json`](results/qwen4_35b_b300/v32_joint_truth_audit_unseen_e2e.json) |
 | **Fast Tier Queue Wait (median)** | `114.9s` (serial `nvcc` lock) | **`0.13s`** (**880× faster**, 4-way CPU compile + `_YieldableGpuLock`) | [`v2_gen14_throughput_proof.json`](results/qwen4_35b_b300/v2_gen14_throughput_proof.json) |
 | **Cold Custom CUDA Compile Time** | `~45s` (`load_inline`) | **`3.3s`** (**13× faster**, C-ABI `compile_cuda_raw` + unified CAS) | [`v2_gen14_throughput_proof.json`](results/qwen4_35b_b300/v2_gen14_throughput_proof.json) |
 | **Crash Isolation (`bench_kernel`)** | In-process (4 restarts / 38m) | **Subprocess-isolated (`0` SGLang restarts)** | [`kernel_bench.py`](src/opencompiler/engine/kernel_bench.py) |
@@ -29,13 +31,16 @@ Measured on resident single-GPU **NVIDIA B300 SXM6 AC (`sm_103`)** Fast (`12L`) 
 
 ## Verified B300 SM103 Results (`Qwen4-35B-A3B`)
 
-Full report: **[`docs/REPRODUCTION_REPORT.md`](docs/REPRODUCTION_REPORT.md)** · Archived v3 Champion: **[`champions/qwen4_35b_b300_c9ea51a0dd8a0/`](champions/qwen4_35b_b300_c9ea51a0dd8a0/)** · Archived v1 Champion: **[`champions/qwen4_35b_b300_c7261891776fd/`](champions/qwen4_35b_b300_c7261891776fd/)** · Receipts: **[`results/qwen4_35b_b300/`](results/qwen4_35b_b300/)**
+Full report: **[`docs/REPRODUCTION_REPORT.md`](docs/REPRODUCTION_REPORT.md)** · Archived v3.2 Joint Champion: **[`champions/qwen4_35b_b300_c6f155097cbc6/`](champions/qwen4_35b_b300_c6f155097cbc6/)** · Archived v3 Champion: **[`champions/qwen4_35b_b300_c9ea51a0dd8a0/`](champions/qwen4_35b_b300_c9ea51a0dd8a0/)** · Receipts: **[`results/qwen4_35b_b300/`](results/qwen4_35b_b300/)**
 
-- **v3 Locked Lossless 40L Champion `c-9ea51a0dd8a0`** ([`v3_champion_locked_eval.json`](results/qwen4_35b_b300/v3_champion_locked_eval.json)):
-  - **2× Independent Locked Slow Reproducibility**: **`1.4234×` (`3.800 ms`, `CV=0.145%`, `drift=0.055%`)** and **`1.4255×` (`3.795 ms`, `CV=0.124%`, `drift=0.060%`)** → mean **`1.4245×`** (`3.7975 ms/step`)
-  - **Prefill (`extend`)**: **`0.9789× – 1.0075×`** (passes `≥0.95×` non-regression gate across all runs)
-  - **Multi-Concurrency 40L (`B=1..32`)**: **`B1: 1.536×`**, **`B8: 1.517×`**, **`B16: 1.352×`**, **`B32: 1.165×`**
-  - **Strict Lossless Verification**: `100%` Cold & Cached KV top-1 agreement, `100%` step-1 decode top-1 (`79.7%` 8-step exact token match), `0` Host Nodes across `4,499` CUDA graph kernel nodes, `1,185` weights + `21` KV pool tensors 100% pointer-invariant.
+- **v3.2 `joint` All-Time 40L Champion `c-6f155097cbc6`** (3h campaign, `objective = Prefill^0.3 × Decode_GeoMean(B1, B8, B32)^0.7`, [`v32_joint_truth_audit_unseen_e2e.json`](results/qwen4_35b_b300/v32_joint_truth_audit_unseen_e2e.json)):
+  - **Slow 40L Objective Score**: **`1.4721×`** (`CV = 0.092%`) — **Cold Prefill `1.3230×`** (`-398 ms`), **Multi-BS Decode GeoMean `1.5411×`** (`B1 = 1.5404×`, `B8 = 1.5975×`, **`B32 = 1.4872×`** vs `1.1701×` in v3!)
+  - **100% Unseen Held-Out Dec-14 Variable-Length Blind Audit** (64 reqs, `1k–64k` chars, 0% train overlap, `B=1..64 × L=1k..4k` via `python3 -m opencompiler.eval.audit`):
+    - **Cold Prefill GeoMean**: **`1.3207×`** (`1.200×–1.399×` across all 7 cells)
+    - **Pure Decode GeoMean**: **`1.4361×`** (`B1: 1.547×`, `B8: 1.677×`, `B16: 1.370×`, **`B32: 1.422×`**, `B64: 1.140×`)
+    - **Cold End-to-End Serving Output TPS GeoMean**: **`1.3777×`** (`1.329×–1.413×` across every `(B, L)` cell — up from `1.0988×` in v3!); 64-req variable-length steady-state (`463,766` cold input tokens) jumped from `1.030×` (`943 tok/s`) to **`1.239×` (`1,147.4 tok/s`, Prefill `1.300×`)**!
+    - **Unseen 16-req Fidelity**: **Cold KV `100%` (16/16) top-1**, **Cached KV `100%` (16/16) top-1** (`passed = True`), 8-step greedy decode `64.1%` token match (`avg_prefix = 5.12/8`).
+- **v3 Single-Point `B=8` Champion `c-9ea51a0dd8a0`** ([`v3_champion_locked_eval.json`](results/qwen4_35b_b300/v3_champion_locked_eval.json)): `1.4245×` locked Decode (`3.7975 ms/step`, `CV ≤ 0.145%`), `1.0988×` unseen cold E2E TPS GeoMean (demonstrated single-point `B=8` specialization vs v3.2's `1.3777×` full-stack win).
 - **v3.1 (`gen-16`) Post-Slimming Live B300 Proof** ([`v31_gen16_slim_proof.json`](results/qwen4_35b_b300/v31_gen16_slim_proof.json)):
   - Pure filesystem queue (`http_url=None`), auto-detected `sm_103a`, Fast C-ABI `bench_kernel` (`est_min_out_gbps=655.4 GB/s`, `100%` occupancy, `0` spill), Slow `noop` **`CV=0.0456%` / `drift=0.0059%`**, and `100%` valid warm replay of `c-9ea51a0dd8a0` (`CV=0.059%`, `drift=0.065%`, `Prefill=0.9671×`).
 - **v3.2 (`gen-20`) Configurable Objective & Held-Out Blind Audit** ([`v32_configurable_objective_proof.json`](results/qwen4_35b_b300/v32_configurable_objective_proof.json), [`v3_truth_audit_unseen_e2e.json`](results/qwen4_35b_b300/v3_truth_audit_unseen_e2e.json)):

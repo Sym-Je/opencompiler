@@ -49,6 +49,11 @@ def _eval_suite(
     backend.run_workload_sample(prompts[: min(4, len(prompts))], max_new_tokens=4, collect_logits=False)
     backend.run_workload_sample(prompts[: min(4, len(prompts))], max_new_tokens=4, collect_logits=False)
 
+    # Warmup on full variable-length batch once (4 tokens) so lazy Triton/FlashInfer JIT
+    # for large prefill shapes never leaks into timed E2E rep 1!
+    backend.flush_cache()
+    backend.engine.generate(prompts, {"temperature": 0.0, "max_new_tokens": 4, "ignore_eos": True})
+
     # 1. Variable-length continuous-batching E2E serving (cold KV)
     e2e_runs = []
     for rep in range(2):

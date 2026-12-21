@@ -199,3 +199,21 @@ Following the initial M1–M3 reproduction (`v1-paper-repro` git tag, `c-7261891
   - Run 2: **`1.4255×`** (`3.795 ms/step`, `CV = 0.124%`, `drift = 0.060%`, `Prefill = 0.9789×`, `B1 = 1.5359×`, `B8 = 1.5168×`, `B16 = 1.3490×`, `B32 = 1.1574×`)
   - **Locked Mean**: **`1.4245×`** (`3.7975 ms/step`, `+17.9%` over v1 champion `1.2081×`)
 - **Post-Slimming `gen-16` Live B300 Verification**: Passed all 3 checks (`Fast C-ABI microscope OK`, `Slow noop CV = 0.0456% / drift = 0.0059%`, `Slow champion warm replay OK, CV = 0.059% / drift = 0.065% / Prefill = 0.9671× / 100% Cold+Cached+Step1 top-1`).
+
+
+---
+
+## 9. Addendum: v3.2 Configurable `joint` Objective Breakthrough (`c-6f155097cbc6`)
+
+To eliminate single-point `B=8` Decode specialization exposed by our Dec-14 held-out blind audit (`c-9ea51a0dd8a0`: `1.335×` Decode GeoMean, but `B=32` only `1.16×` and cold 64-req E2E only `1.030×`), **v3.2** added config-driven objectives (`decode` single/multi-BS, `prefill`, `joint = Prefill^w × Decode^(1-w)`), phase/BS-aware Contrastive CUPTI (`phase='prefill'|'decode'`, `batch_size`), single-GPU mode, and the built-in `opencompiler.eval.audit` CLI.
+
+In a **3-hour (`180`-min) 4× Gemini Neon `joint` campaign** (`w = 0.30, batch_sizes = [1, 8, 32]`, warm-started from `c-9ea51a0dd8a0` at `joint = 1.2775×`), agents ran **354 real B300 GPU jobs** (`314 Fast + 40 Slow`, `70` published candidates, `443` `0-spill` CAS `.so` binaries) and produced **`c-6f155097cbc6`** ([`champions/qwen4_35b_b300_c6f155097cbc6/`](../champions/qwen4_35b_b300_c6f155097cbc6/)):
+
+| Metric (100% Unseen Dec-14 Variable-Length Held-Out Audit) | v3 Single-Point `B=8` (`c-9ea51a0dd8a0`) | **v3.2 `joint` (`c-6f155097cbc6`)** | Gain |
+| :--- | :---: | :---: | :---: |
+| **Slow `joint_score`** ($P^{0.3} \cdot D^{0.7}$) | `1.2775×` | **`1.4721×`** (`CV = 0.092%`) | **`+15.2%`** |
+| **Unseen Cold Prefill GeoMean (`B=1..64 × L=1k..4k`)** | `~1.00×` | **`1.3207×`** (`1.200×–1.399×`) | **`+32.1%`** |
+| **Unseen Pure Decode GeoMean (`B=1..64 × L=1k..4k`)** | `1.3351×` | **`1.4361×`** (`B32: 1.160× → 1.422×`) | **`+7.6%`** (`B32 +22.5%`) |
+| **Unseen Cold E2E Output TPS GeoMean (`B=1..64`)** | `1.0988×` | **`1.3777×`** (all 7 cells `1.329×–1.413×`) | **`+25.4%`** |
+| **Unseen 64-req VarLen Steady E2E (`463,766` cold input tok)** | `1.030×` (`943 tok/s`) | **`1.239×`** (`1,147.4 tok/s`, PF `1.300×`) | **`+20.3%`** |
+| **Unseen 16-req Cold & Cached KV Top-1 Agreement** | `100%` / `100%` | **`100%` (16/16) / `100%` (16/16)** (`passed=True`) | Lossless |

@@ -7,7 +7,7 @@
   "image": "harbor.local.clusters/bp/sglang-k31@sha256:8429941c1637606ae18536fd865657514222219bc53af628b540f3028b994c49",
   "tiers": ["fast", "slow"],
   "objective": {
-    "mode": "decode",
+    "mode": "joint",
     "batch_sizes": [1, 8, 32],
     "context_len": 4096,
     "prefill_weight": 0.3,
