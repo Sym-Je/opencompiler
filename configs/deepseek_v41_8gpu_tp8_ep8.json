@@ -1,0 +1,33 @@
+{
+  "target": "DeepSeek-v4.1 (Nex-IC) [Top-2: TP=8, EP=8]",
+  "model_path": "/gpfs/shared_data/models/nex-agi/Nex-IC",
+  "sglang_source_root": "/gpfs/users/jixinpeng/opencompiler/runtime/sglang_src",
+  "hardware": "8xB300 SXM6 AC (NVLink single-node, TP=8, EP=8, 267.69GB HBM3e/GPU)",
+  "tiers": ["slow"],
+  "objective": {
+    "mode": "joint",
+    "batch_sizes": [1, 8, 32],
+    "context_len": 4096,
+    "prefill_weight": 0.3,
+    "prefill_min_speedup": 0.95,
+    "decode_min_speedup": 0.95
+  },
+  "slow_tier": {
+    "gpus": 8,
+    "tp_size": 8,
+    "ep_size": 8,
+    "dp_size": 1,
+    "enable_dp_attention": false,
+    "mem_fraction_static": 0.80
+  },
+  "agent": {
+    "harness": "antigravity",
+    "model": "gemini-4-neon-high",
+    "effort": "high",
+    "workers": 4
+  },
+  "eval": {
+    "agentx_dir": "/gpfs/shared_data/maas/agentx-kit",
+    "prompts_json": "/gpfs/users/jixinpeng/opencompiler/runtime/real_cohort_prompts.json"
+  }
+}

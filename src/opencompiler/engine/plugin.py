@@ -551,6 +551,17 @@ def _rpc_hook(original: Any, scheduler: Any, request: Any) -> Any:
 
     payload = json.loads(request.parameters["payload"])
     result = execute_rpc(scheduler, payload)
+    # Multi-GPU TP>1 barrier: keep all TP ranks strictly synchronized after swap/graph recapture
+    tp_group = getattr(scheduler, "tp_group", None)
+    cpu_group = getattr(tp_group, "cpu_group", None) if tp_group is not None else None
+    if cpu_group is not None and int(getattr(scheduler, "tp_size", 1) or 1) > 1:
+        try:
+            import torch.distributed as dist
+
+            if dist.is_initialized():
+                dist.barrier(group=cpu_group)
+        except Exception:
+            pass
     return RpcReqOutput(success=bool(result.get("ok")), message=json.dumps(result))
 
 

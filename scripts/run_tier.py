@@ -28,6 +28,8 @@ def main() -> int:
     p.add_argument("--model-path", required=True)
     p.add_argument("--tp-size", type=int, default=1)
     p.add_argument("--ep-size", type=int, default=1)
+    p.add_argument("--dp-size", type=int, default=1)
+    p.add_argument("--enable-dp-attention", action="store_true")
     p.add_argument("--fast-layers", type=int, default=12)
     p.add_argument("--mem-fraction", type=float, default=0.80)
     p.add_argument("--prompts-json", type=Path, default=None)
@@ -53,6 +55,8 @@ def main() -> int:
         tier=a.tier,
         tp_size=a.tp_size,
         ep_size=a.ep_size,
+        dp_size=a.dp_size,
+        enable_dp_attention=a.enable_dp_attention,
         fast_num_layers=a.fast_layers,
         mem_fraction_static=a.mem_fraction,
     )

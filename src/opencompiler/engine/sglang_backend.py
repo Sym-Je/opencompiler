@@ -30,6 +30,8 @@ class SGLangEngineBackend(EngineBackendAdapter):
         tier: str,
         tp_size: int = 1,
         ep_size: int = 1,
+        dp_size: int = 1,
+        enable_dp_attention: bool = False,
         fast_num_layers: int = 12,
         mem_fraction_static: float = 0.80,
         bs_ladder: list[int] | None = None,
@@ -40,6 +42,8 @@ class SGLangEngineBackend(EngineBackendAdapter):
         self.tier = tier
         self.tp_size = int(tp_size)
         self.ep_size = int(ep_size)
+        self.dp_size = int(dp_size)
+        self.enable_dp_attention = bool(enable_dp_attention)
         self.bs_ladder = list(bs_ladder or DEFAULT_COMPACT_BS_LADDER)
         self.subset_manifest: dict[str, Any] | None = None
 
@@ -81,6 +85,9 @@ class SGLangEngineBackend(EngineBackendAdapter):
         }
         if self.ep_size > 1:
             engine_kwargs["ep_size"] = self.ep_size
+        if self.enable_dp_attention:
+            engine_kwargs["enable_dp_attention"] = True
+            engine_kwargs["dp_size"] = max(self.dp_size, self.tp_size)
 
         if tier == "fast":
             cfg = json.loads((Path(self.model_path) / "config.json").read_text(encoding="utf-8"))
