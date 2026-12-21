@@ -175,3 +175,27 @@ Forensic telemetry from our extended 3-hour run (`56` Fast evals, `29` Slow eval
 | **Slow Multi-Step `bs=8` Decode CUDA Graph Gate** | `sglang_backend.py` + `verifier.py` | **Caught a silent decode-only `NaN` bug** in `c-d7992b3181cd` (`1.556×` fake speedup that passed v1 `max_new_tokens=1` prefill at `top1=1.0`, yet hit `all_finite=False, step1_top1=0.0, matched=8/64` on `m≤8` decode!), while certifying `c-7261891776fd` (`1.2081×`, `all_finite=True`, `step1_top1=87.5%`, `cos=0.968`, `40/64` autoregressive match) |
 | **Dict-Item Patches + Baseline Anchor Guard + Transient OAuth Jittered Retry + Orphan Recovery + Rich Leaderboard** | `patches.py`, `queue_transport.py`, `agy_session.py`, `orchestrator.py`, `board.py`, `tools.py` | 13/13 unit tests green; preserves `conversation_id` across `oauth2 502/EOF` glitches; auto-recovers crashed `running/` jobs on restart |
 
+
+
+---
+
+## 8. Addendum: v2 → v3.1 (`gen-11` → `gen-16`) System Evolution & `1.4245×` Locked Champion
+
+Following the initial M1–M3 reproduction (`v1-paper-repro` git tag, `c-7261891776fd` at `1.2081×` / `CV 1.59%`), we systematically eliminated the engine's measurement variance, compilation bottlenecks, and blind spots while preserving 100% model-agnostic Bitter-Lesson purity:
+
+### 8.1 Empirical System Upgrades (All Verified Live on B300 SM103)
+1. **Variance Elimination (`gen-13`, [`v2_gen13_low_variance_proof.json`](../results/qwen4_35b_b300/v2_gen13_low_variance_proof.json))**: Diagnosed `1.4%–1.9%` Slow CV as BF16 MoE autoregressive token divergence (`±174 µs` expert-count swing) + CPU metadata bubbles. GPU-only real-traffic Token Lock on timed arms (always OFF for verification) + class-level pure `FullCudaGraphBackend.replay()` CUDA event bracketing + 10% trimmed mean dropped Slow noop CV **27×** from `1.402% → 0.052%` (`drift: 1.765% → 0.011%`), later reaching **`0.0456%`** on `gen-16`.
+2. **Throughput & Crash Isolation (`gen-12` / `gen-14`, [`v2_gen14_throughput_proof.json`](../results/qwen4_35b_b300/v2_gen14_throughput_proof.json))**: Subprocess-isolated `bench_kernel` eliminated all Fast SGLang crash restarts (`4 → 0`). Decoupling 4-way parallel CPU `nvcc` builds via `_YieldableGpuLock` + C-ABI `compile_cuda_raw` (`3.3s` vs `45s` `load_inline`) + fail-fast boot-calibrated verification cut Fast queue median wait from **`114.9s → 0.13s`** (**880×**).
+3. **Pure-Instrument v3 (`gen-15`, [`v3_gen15_instruments_proof.json`](../results/qwen4_35b_b300/v3_gen15_instruments_proof.json))**:
+   - **Prefill Non-Regression Guard (`>=0.95×` on Slow) + Champion Multi-BS Snapshot (`B∈{1,8,16,32}`)**: Blocked `6/10` early Slow submissions with `-9%..-11%` Prefill regressions, driving agents to `0/18` subsequent Prefill regressions and `1.0075×` Prefill speedups.
+   - **Zero-Privilege Hardware Microscope**: Warm/Cold-L2 ratio, auto `est_min_out_gbps` / `cand_hbm_gbps`, `ptxas` SM occupancy & register/SMEM limiter, and `cuobjdump --dump-sass` mix with zero `ncu` privileges.
+   - **Contrastive Critical-Path CUPTI Diff**: Frontier-Sweep (`inv_err=0.0ms`) automatic `Δcritical_ms` Top-wins & Top-regressions vs Slow Champion/Baseline.
+4. **v3.1 Clean & General Slimming (`gen-16`, [`v31_gen16_slim_proof.json`](../results/qwen4_35b_b300/v31_gen16_slim_proof.json))**: Archived `cost_model/` under git tag `v1-paper-repro`, removed dead `mcp_server.py`, redundant HTTP proxy layer, and one-off probe scripts (`-1,245` lines across `src + scripts`), unified `jit_cas.py` CAS compilation pipeline, decomposed `execute_job()`, and eliminated all hardcoded personal paths, GPU architectures, and model names.
+
+### 8.2 Locked v3 Champion `c-9ea51a0dd8a0` ([`v3_champion_locked_eval.json`](../results/qwen4_35b_b300/v3_champion_locked_eval.json))
+- **Archived Bundle**: [`champions/qwen4_35b_b300_c9ea51a0dd8a0/`](../champions/qwen4_35b_b300_c9ea51a0dd8a0/) (`21` modular CUDA/Python files)
+- **2× Independent Locked Slow Reproducibility (`gen-15`)**:
+  - Run 1: **`1.4234×`** (`3.800 ms/step`, `CV = 0.145%`, `drift = 0.055%`, `Prefill = 0.9913×`, `B1 = 1.5360×`, `B16 = 1.3522×`, `B32 = 1.1652×`)
+  - Run 2: **`1.4255×`** (`3.795 ms/step`, `CV = 0.124%`, `drift = 0.060%`, `Prefill = 0.9789×`, `B1 = 1.5359×`, `B8 = 1.5168×`, `B16 = 1.3490×`, `B32 = 1.1574×`)
+  - **Locked Mean**: **`1.4245×`** (`3.7975 ms/step`, `+17.9%` over v1 champion `1.2081×`)
+- **Post-Slimming `gen-16` Live B300 Verification**: Passed all 3 checks (`Fast C-ABI microscope OK`, `Slow noop CV = 0.0456% / drift = 0.0059%`, `Slow champion warm replay OK, CV = 0.059% / drift = 0.065% / Prefill = 0.9671× / 100% Cold+Cached+Step1 top-1`).

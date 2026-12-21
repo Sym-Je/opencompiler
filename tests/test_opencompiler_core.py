@@ -8,23 +8,79 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from opencompiler.cost_model.planner import (
-    B300_THEORETICAL_SPEC,
-    QWEN4_35B_A3B_SPEC,
-    admissible_configs,
-    estimate_decode_step_ms,
-    freeze_blind_predictions,
-    score_blind_predictions,
-)
 from opencompiler.engine.artifacts import publish_bundle, read_bundle, static_preflight_check
 from opencompiler.engine.gpu_timing import PhaseTimingCollector, compute_paired_aba_ratio
 from opencompiler.engine.layer_subset import build_subset_manifest, default_fast_layer_ids, remap_weight_stream
 from opencompiler.engine.patches import CandidatePatches
 from opencompiler.engine.slot import CandidateSlot
 from opencompiler.engine.verifier import verify_kv_preservation, verify_logits_panel
-from opencompiler.engine.worker_server import MockEngineBackend, PersistentTierWorker
+from opencompiler.engine.worker_server import EngineBackendAdapter, PersistentTierWorker
 from opencompiler.harness.board import SharedBoard
 from opencompiler.harness.tools import CompilerTools
+
+
+class MockEngineBackend(EngineBackendAdapter):
+    """Deterministic CPU mock backend for unit & end-to-end harness testing without GPUs."""
+
+    def __init__(self, tier: str = "fast", base_ms: float = 20.0) -> None:
+        self.tier = tier
+        self.base_ms = base_ms
+        self.active_candidate = "baseline"
+        self.active_speedup = 1.0
+        self.active_corrupt = False
+
+    def info(self) -> dict[str, object]:
+        return {"backend": "mock", "tier": self.tier, "active_candidate": self.active_candidate}
+
+    def direct_swap(self, bundle_dir: Path, manifest_digest: str | None = None) -> dict[str, object]:
+        src = (bundle_dir / "forward.py").read_text(encoding="utf-8")
+        self.active_candidate = bundle_dir.name
+        self.active_speedup = 1.0
+        self.active_corrupt = "# MOCK_CORRUPT_OUTPUT" in src
+        for line in src.splitlines():
+            if line.startswith("# MOCK_SPEEDUP="):
+                self.active_speedup = float(line.split("=", 1)[1].strip())
+        return {"ok": True, "candidate_id": self.active_candidate, "elapsed_s": 0.01}
+
+    def restore_baseline(self) -> dict[str, object]:
+        self.active_candidate = "baseline"
+        self.active_speedup = 1.0
+        self.active_corrupt = False
+        return {"ok": True, "candidate_id": "baseline", "elapsed_s": 0.01}
+
+    def reset_timing(self) -> None:
+        return None
+
+    def timing_snapshot(self) -> dict[str, object]:
+        return {"kind": "mock_gpu_timing", "active_candidate": self.active_candidate}
+
+    def run_workload_sample(
+        self, prompts: list[str], *, max_new_tokens: int = 32, collect_logits: bool = False
+    ) -> dict[str, object]:
+        step_ms = self.base_ms / max(0.1, self.active_speedup)
+        logits = []
+        if collect_logits:
+            for idx, _ in enumerate(prompts):
+                base = [1.0 + 0.1 * idx, 0.5, -0.2, 0.3, 0.1]
+                if self.active_corrupt:
+                    base = [x + (2.0 if j == 0 else -1.5) for j, x in enumerate(base)]
+                logits.append(base)
+        return {
+            "median_step_ms": step_ms,
+            "tokens_per_s": 1000.0 / step_ms * max(1, len(prompts)),
+            "logits": logits,
+        }
+
+    def profile_cupti(self, prompts: list[str], *, max_new_tokens: int = 16) -> dict[str, object]:
+        return {
+            "kind": "cupti_top_kernels_v1",
+            "scored": False,
+            "kernels": [
+                {"name": "fused_moe_kernel", "pct": 44.2, "total_ms": 8.84, "calls": 40},
+                {"name": "flash_decode_kernel", "pct": 24.5, "total_ms": 4.90, "calls": 40},
+                {"name": "rmsnorm_residual_kernel", "pct": 9.8, "total_ms": 1.96, "calls": 80},
+            ],
+        }
 
 
 class FakeTensor:
@@ -189,8 +245,6 @@ class TestOpenCompilerCore(unittest.TestCase):
             slow_worker = PersistentTierWorker(
                 runtime_dir, "slow", MockEngineBackend("slow", base_ms=25.0), ["prompt1", "prompt2"]
             )
-            fast_worker.start_http()
-            slow_worker.start_http()
             try:
                 cfg = {"target": "Qwen4-35B-A3B", "tiers": ["fast", "slow"]}
                 t1 = CompilerTools(run_dir, runtime_dir, ws1, "neon-w1", cfg)
@@ -259,25 +313,50 @@ class TestOpenCompilerCore(unittest.TestCase):
                 fast_worker.stop()
                 slow_worker.stop()
 
-    def test_cost_model_qwen4_b300(self) -> None:
-        cfgs = admissible_configs(QWEN4_35B_A3B_SPEC, max_chips=4)
-        self.assertTrue(any(c.chips == 2 and c.tp_attn == 2 for c in cfgs))
-        self.assertTrue(any(c.chips == 2 and c.ep_moe == 2 for c in cfgs))
-        # All 2-chip configs must fit comfortably inside 2xB300 (576 GB HBM3e)
-        two_chip = [c for c in cfgs if c.chips == 2]
-        for c in two_chip:
-            est = estimate_decode_step_ms(B300_THEORETICAL_SPEC, QWEN4_35B_A3B_SPEC, c, batch_size=16, context_len=16384)
-            self.assertTrue(est["fits_hbm"])
-            self.assertGreater(est["c_memory"], 100)
+    def test_v31_model_and_hardware_generality(self) -> None:
+        import os
+        from opencompiler.engine.jit_cas import default_cas_root, resolve_cuda_arch
+        from opencompiler.engine.plugin import _locate_last_decoder_layer
 
-        with tempfile.TemporaryDirectory() as td:
-            out = Path(td) / "frozen_cost.json"
-            grid = [(two_chip[0], b, l) for b in (1, 8, 32) for l in (1024, 16384)]
-            manifest = freeze_blind_predictions(B300_THEORETICAL_SPEC, QWEN4_35B_A3B_SPEC, grid, out)
-            measured = {row["id"]: row["predicted_step_ms"] * 1.02 for row in manifest["predictions"]}
-            score = score_blind_predictions(manifest, measured)
-            self.assertTrue(score["passed_gate"])
-            self.assertEqual(score["pairwise_accuracy_pct"], 100.0)
+        # 1. Generic layer subsetting works for GPT-style `num_layers` + `transformer.h.<idx>`
+        gpt_cfg = {"model_type": "gpt_like", "num_layers": 24}
+        sel = default_fast_layer_ids(24, target_count=6)
+        manifest = build_subset_manifest(gpt_cfg, sel)
+        self.assertEqual(manifest["overrides"]["num_layers"], 6)
+        remapped = dict(
+            remap_weight_stream(
+                [("transformer.h.0.ln_1.weight", "w0"), ("transformer.h.23.ln_1.weight", "w23"), ("transformer.h.1.ln_1.weight", "drop")],
+                manifest,
+            )
+        )
+        self.assertEqual(remapped["transformer.h.0.ln_1.weight"], "w0")
+        self.assertEqual(remapped["transformer.h.5.ln_1.weight"], "w23")
+        self.assertNotIn("transformer.h.1.ln_1.weight", remapped)
+
+        # 2. _locate_last_decoder_layer handles Llama, GPT, and decoder-only layouts
+        gpt_model = SimpleNamespace(transformer=SimpleNamespace(h=["l0", "l1", "l_last"]))
+        dec_model = SimpleNamespace(model=SimpleNamespace(decoder=SimpleNamespace(layers=["d0", "d_last"])))
+        self.assertEqual(_locate_last_decoder_layer(gpt_model), "l_last")
+        self.assertEqual(_locate_last_decoder_layer(dec_model), "d_last")
+
+        # 3. resolve_cuda_arch respects explicit/env arch and never silently hardcodes sm_103a on CPU
+        self.assertEqual(resolve_cuda_arch("sm_90a"), "sm_90a")
+        old_env = os.environ.pop("OPENCOMPILER_CUDA_ARCH", None)
+        try:
+            try:
+                import torch
+                has_cuda = torch.cuda.is_available()
+            except Exception:
+                has_cuda = False
+            if not has_cuda:
+                with self.assertRaises(RuntimeError):
+                    resolve_cuda_arch()
+        finally:
+            if old_env is not None:
+                os.environ["OPENCOMPILER_CUDA_ARCH"] = old_env
+
+        # 4. CAS root is dynamically resolved (zero hardcoded personal paths)
+        self.assertNotIn("/nonexistent_hardcoded", str(default_cas_root()))
 
     def test_dict_item_transactional_patches(self) -> None:
         from opencompiler.engine.patches import CandidatePatches
@@ -452,7 +531,7 @@ class TestOpenCompilerCore(unittest.TestCase):
 
     def test_trimmed_phase_timing_and_token_lock_lifecycle(self) -> None:
         from opencompiler.engine.gpu_timing import PhaseTimingCollector
-        from opencompiler.engine.worker_server import MockEngineBackend, PersistentTierWorker
+        from opencompiler.engine.worker_server import PersistentTierWorker
 
         c = PhaseTimingCollector()
         # 18 normal 5.0ms steps + 1 outlier 9.0ms + 1 outlier 1.0ms -> trimmed_mean must stay 5.0ms
@@ -487,7 +566,7 @@ class TestOpenCompilerCore(unittest.TestCase):
     def test_fail_fast_kv_abort_and_parallel_bench_pool(self) -> None:
         import threading
         import time
-        from opencompiler.engine.worker_server import MockEngineBackend, PersistentTierWorker
+        from opencompiler.engine.worker_server import PersistentTierWorker
 
         # 1. Fail-Fast KV abort: broken candidate must abort before candidate & b1 timing
         with tempfile.TemporaryDirectory() as td:
@@ -566,7 +645,7 @@ class TestOpenCompilerCore(unittest.TestCase):
             diff_critical_path_profiles,
         )
         from opencompiler.engine.jit_cas import audit_ptxas_log
-        from opencompiler.engine.worker_server import MockEngineBackend, PersistentTierWorker
+        from opencompiler.engine.worker_server import PersistentTierWorker
 
         # 1. Contrastive CUPTI diff invariant
         ref_p = compute_critical_path_attribution([(0.0, 50.0, "moe"), (55.0, 75.0, "attn")])

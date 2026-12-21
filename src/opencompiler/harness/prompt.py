@@ -34,7 +34,7 @@ Hard Contract:
 4. Unrestricted optimization space: inspect raw SGLang source at `{sglang_source_root}` directly (locate the target model class under `srt/models/`); write custom CUDA C++/PTX/CuTeDSL/Triton kernels, fuse epilogues & PDL chains, tune vendor library tiles/configs, remove dead/padded work, or dispatch across batch sizes.
 
 High-Throughput Workflow:
-- Invoke OpenCompiler tools via MCP (if registered) or directly via shell:
+- Invoke OpenCompiler tools directly via shell:
   `python3 -m opencompiler.harness.cli <tool_name> '<json_args>'`
   Available tools: `protocol_status`, `profile_candidate`, `bench_kernel`, `publish_candidate`, `checkout_candidate`, `submit_candidate`, `experiment_result`, `board_post`, `board_read`.
 - Start with `protocol_status` (includes Top-5 Fast/Slow leaderboard, recent Slow rejections, and pinned board rules), `board_read`, and an unscored `profile_candidate` (`{{"tier":"fast"}}`). Use `critical_adds_ms`, `hidden_pct`, and `gap_before_ms` to attack ONLY kernels on the true critical path (do NOT serialize kernels already hidden on side streams!).

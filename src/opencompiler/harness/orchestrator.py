@@ -157,10 +157,13 @@ def run_campaign(
         # Slight stagger prevents simultaneous startup bursts against CLI auth endpoint
         time.sleep((idx - 1) * 3.0)
         try:
+            target_model = cfg.get("target")
+            if not target_model:
+                raise ValueError(f"Campaign config {config_path} must specify a non-empty 'target' model name")
             base_prompt = build_worker_prompt(
                 worker_id=wid,
-                model_name=cfg.get("target", "Qwen4-35B-A3B"),
-                hardware_desc=cfg.get("hardware", "2xB300 (1 Fast + 1 Slow)"),
+                model_name=str(target_model),
+                hardware_desc=str(cfg.get("hardware", "single-GPU (Fast + Slow tiers)")),
                 sglang_source_root=sglang_src,
                 budget_minutes=budget_minutes,
             )

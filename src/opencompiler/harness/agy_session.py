@@ -1,6 +1,6 @@
 """Antigravity (agy) + Gemini Neon native worker session supervisor.
 
-Replaces Claude Code invocation with `/gpfs/users/jixinpeng/.local/bin/agy`:
+Drives `agy` non-interactively with:
 - Model pinned to `gemini-4-neon-high` (or `gemini-4-neon-xhigh`).
 - Native conversation persistence (`--conversation <id>`) so Antigravity owns
   context management and automatic compaction (TKCC §4.4 Bitter Lesson).
@@ -25,7 +25,6 @@ from typing import Any
 
 from ..engine.artifacts import atomic_json
 
-DEFAULT_AGY_BIN = "/gpfs/users/jixinpeng/.local/bin/agy"
 DEFAULT_MODEL = "gemini-4-neon-high"
 ALLOWED_NEON_MODELS = frozenset(
     {
@@ -38,13 +37,15 @@ ALLOWED_NEON_MODELS = frozenset(
 
 
 def resolve_agy_bin(explicit: str | None = None) -> str:
-    candidate = explicit or os.environ.get("OPENCOMPILER_AGY_BIN") or DEFAULT_AGY_BIN
-    if Path(candidate).is_file() and os.access(candidate, os.X_OK):
-        return candidate
-    found = shutil.which("agy")
-    if found:
-        return found
-    raise FileNotFoundError(f"Antigravity CLI (`agy`) not found at {candidate!r} or in PATH")
+    for candidate in (
+        explicit,
+        os.environ.get("OPENCOMPILER_AGY_BIN"),
+        shutil.which("agy"),
+        str(Path.home() / ".local" / "bin" / "agy"),
+    ):
+        if candidate and Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    raise FileNotFoundError("Antigravity CLI (`agy`) not found in PATH, OPENCOMPILER_AGY_BIN, or ~/.local/bin/agy")
 
 
 _TRANSIENT_ERROR_PATTERNS = (

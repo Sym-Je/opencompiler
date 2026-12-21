@@ -1,4 +1,4 @@
-"""Real SGLang persistent engine backend for B300 (SM103) Fast/Slow tiers.
+"""Real SGLang persistent engine backend for single-GPU / multi-GPU Fast & Slow tiers.
 
 Connects PersistentTierWorker to a resident SGLang Engine with:
 - Zero upstream SGLang edits (uses opencompiler.engine.plugin hooks)
@@ -28,11 +28,12 @@ class SGLangEngineBackend(EngineBackendAdapter):
         *,
         model_path: str,
         tier: str,
-        tp_size: int = 2,
+        tp_size: int = 1,
         ep_size: int = 1,
         fast_num_layers: int = 12,
         mem_fraction_static: float = 0.80,
         bs_ladder: list[int] | None = None,
+        cache_dir: Path | None = None,
         extra_engine_kwargs: dict[str, Any] | None = None,
     ) -> None:
         self.model_path = str(model_path)
@@ -42,8 +43,15 @@ class SGLangEngineBackend(EngineBackendAdapter):
         self.bs_ladder = list(bs_ladder or DEFAULT_COMPACT_BS_LADDER)
         self.subset_manifest: dict[str, Any] | None = None
 
-        # Configure persistent compile caches on GPFS for cross-submission binary reuse (TKCC §4.2)
-        cache_root = Path("/gpfs/users/jixinpeng/opencompiler/cache")
+        # Configure persistent compile caches for cross-submission binary reuse (TKCC §4.2)
+        env_cache = os.environ.get("OPENCOMPILER_CACHE_DIR")
+        if cache_dir is not None:
+            cache_root = Path(cache_dir).resolve()
+        elif env_cache:
+            cache_root = Path(env_cache).expanduser().resolve()
+        else:
+            repo_root = Path(__file__).resolve().parents[3]
+            cache_root = (repo_root / "cache") if (repo_root / "pyproject.toml").is_file() else (Path.cwd() / "cache")
         for env_key, sub in (
             ("TRITON_CACHE_DIR", "triton"),
             ("TORCHINDUCTOR_CACHE_DIR", "inductor"),
@@ -77,7 +85,7 @@ class SGLangEngineBackend(EngineBackendAdapter):
         if tier == "fast":
             cfg = json.loads((Path(self.model_path) / "config.json").read_text(encoding="utf-8"))
             tc = cfg.get("text_config", cfg)
-            total_layers = int(tc["num_hidden_layers"])
+            total_layers = int(tc.get("num_hidden_layers") or tc.get("num_layers") or tc.get("n_layer"))
             if fast_num_layers < total_layers:
                 block_sz = int(tc.get("full_attention_interval", 1) or 1)
                 req_ids = list(tc.get("ple_layer_ids") or [])

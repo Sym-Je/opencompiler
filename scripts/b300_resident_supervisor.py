@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""In-Pod Resilient B300 Resident Supervisor.
+"""In-Pod Resilient Resident GPU Supervisor.
 
-Keeps a B300 Volcano Job alive continuously across code updates, engine restarts,
-B0 Stock baseline runs, Fast/Slow tier switching, and experimental candidate
-crashes — so the allocated B300 GPU is NEVER released back to the queue until
-explicitly commanded (`shutdown`).
+Keeps a GPU job alive continuously across code updates, engine restarts,
+baseline runs, Fast/Slow tier switching, and experimental candidate crashes —
+so the allocated GPU is NEVER released back to the queue until explicitly commanded (`shutdown`).
 
 Control protocol (GPFS atomic JSON, zero kubectl needed):
   Control file:  <runtime_dir>/supervisors/<slot>/desired.json
@@ -34,7 +33,8 @@ from typing import Any
 
 os.umask(0o000)
 
-sys.path.insert(0, "/gpfs/users/jixinpeng/opencompiler/src")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "src"))
 from opencompiler.engine.artifacts import atomic_json
 
 
@@ -59,9 +59,9 @@ def _kill_tree(proc: subprocess.Popen[Any] | None) -> None:
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="Resilient in-pod B300 GPU supervisor")
+    p = argparse.ArgumentParser(description="Resilient in-pod GPU supervisor")
     p.add_argument("--slot", required=True, help="Logical GPU slot name, e.g. fast or slow")
-    p.add_argument("--runtime-dir", type=Path, default=Path("/gpfs/users/jixinpeng/opencompiler/runtime"))
+    p.add_argument("--runtime-dir", type=Path, default=REPO_ROOT / "runtime")
     p.add_argument("--initial-cmd", default="", help="Optional initial service command if desired.json absent")
     p.add_argument("--poll-s", type=float, default=1.0)
     a = p.parse_args()

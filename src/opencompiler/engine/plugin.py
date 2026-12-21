@@ -191,6 +191,9 @@ def _locate_last_decoder_layer(model: Any) -> Any | None:
     for path in (
         ("language_model", "model", "layers"),
         ("model", "layers"),
+        ("model", "decoder", "layers"),
+        ("transformer", "h"),
+        ("gpt_neox", "layers"),
         ("layers",),
     ):
         cur = model

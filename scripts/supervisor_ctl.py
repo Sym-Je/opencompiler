@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CPU-side controller for the in-pod B300 Resident Supervisors (fast / slow)."""
+"""CPU-side controller for the in-pod Resident GPU Supervisors (fast / slow)."""
 
 from __future__ import annotations
 
@@ -9,13 +9,14 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, "/gpfs/users/jixinpeng/opencompiler/src")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "src"))
 from opencompiler.engine.artifacts import atomic_json
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="Control resident B300 pods without releasing GPUs")
-    p.add_argument("--runtime-dir", type=Path, default=Path("/gpfs/users/jixinpeng/opencompiler/runtime"))
+    p = argparse.ArgumentParser(description="Control resident GPU pods without releasing GPUs")
+    p.add_argument("--runtime-dir", type=Path, default=REPO_ROOT / "runtime")
     sub = p.add_subparsers(dest="action", required=True)
 
     st = sub.add_parser("status")

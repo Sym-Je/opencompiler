@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opencompiler"
-version = "0.1.0"
-description = "Clean, high-throughput continual AI inference compiler reproducing Together Compiler (TKCC) on B300 + SGLang + Antigravity Gemini Neon."
+version = "0.2.0"
+description = "Model-agnostic, high-throughput, low-variance continual AI inference compiler for SGLang + Antigravity Gemini Neon."
 requires-python = ">=3.10"
 dependencies = []
 
 [project.scripts]
-opencompiler-mcp = "opencompiler.harness.mcp_server:main"
+opencompiler-cli = "opencompiler.harness.cli:main"
 opencompiler-campaign = "opencompiler.harness.orchestrator:main"
 
 [project.entry-points."sglang.srt.plugins"]

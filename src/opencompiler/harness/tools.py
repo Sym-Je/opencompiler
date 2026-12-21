@@ -1,8 +1,8 @@
-"""Minimal, high-throughput MCP toolset for Antigravity + Gemini Neon workers.
+"""Minimal, high-throughput toolset for Antigravity + Gemini Neon workers.
 
 Follows TKCC Bitter Lesson (§4.4):
 - Zero expert knowledge base, zero prescribed strategy DAG, zero heavy CLI logging.
-- L0 CPU preflight & content-hash deduplication prevent wasting B300 GPU time.
+- L0 CPU preflight & content-hash deduplication prevent wasting GPU time.
 - Exposes live queue depth & median job time for both fast and slow tiers so
   parallel agents self-load-balance and pipeline submissions asynchronously.
 """
@@ -20,7 +20,7 @@ from typing import Any
 
 from ..engine.artifacts import atomic_json, checked_id, publish_bundle, read_bundle
 from ..engine.cupti_critical_path import diff_critical_path_profiles
-from ..engine.queue_transport import DualChannelClient, TierRegistry
+from ..engine.queue_transport import TierClient, TierRegistry
 from .board import SharedBoard
 
 
@@ -47,7 +47,7 @@ class CompilerTools:
         self.board = SharedBoard(self.run_dir / "board.jsonl")
         self.registry = TierRegistry(self.runtime_dir)
         self.clients = {
-            tier: DualChannelClient(self.runtime_dir, tier)
+            tier: TierClient(self.runtime_dir, tier)
             for tier in self.config.get("tiers", ("fast", "slow"))
         }
 
@@ -175,7 +175,7 @@ class CompilerTools:
             return {
                 "worker": self.worker,
                 "target": self.config.get("target"),
-                "hardware": self.config.get("hardware", "2xB300 (1 Fast + 1 Slow)"),
+                "hardware": self.config.get("hardware", "single-GPU (Fast + Slow tiers)"),
                 "tiers": {t: c.tier_status() for t, c in self.clients.items()},
                 "champions": self._champions_summary(),
                 "leaderboard": leaderboard,

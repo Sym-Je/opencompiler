@@ -18,8 +18,8 @@ from typing import Any, Iterable, Iterator
 
 ENV_LAYER_SUBSET = "OPENCOMPILER_FAST_LAYER_SUBSET"
 
-# Matches `model.layers.12.mlp...`, `language_model.model.layers.12...`, `layers.12...`
-_LAYER_RE = re.compile(r"^((?:[a-zA-Z0-9_]+\.)*layers\.)(\d+)(\..*)$")
+# Matches `model.layers.12.mlp...`, `language_model.model.layers.12...`, `transformer.h.12...`, `layers.12...`
+_LAYER_RE = re.compile(r"^((?:[a-zA-Z0-9_]+\.)*(?:layers|h)\.)(\d+)(\..*)$")
 
 
 def default_fast_layer_ids(
@@ -62,7 +62,8 @@ def default_fast_layer_ids(
 
 def build_subset_manifest(config: dict[str, Any], selected: list[int]) -> dict[str, Any]:
     text = config.get("text_config", config)
-    count = int(text["num_hidden_layers"])
+    layer_key = next((k for k in ("num_hidden_layers", "num_layers", "n_layer") if k in text), "num_hidden_layers")
+    count = int(text[layer_key])
     if (
         not selected
         or any(type(i) is not int or not 0 <= i < count for i in selected)
@@ -80,7 +81,7 @@ def build_subset_manifest(config: dict[str, Any], selected: list[int]) -> dict[s
         raise ValueError(f"Subset omits required ple_layer_ids: {missing_ple}")
 
     def _remap_text_block(src: dict[str, Any]) -> dict[str, Any]:
-        out: dict[str, Any] = {"num_hidden_layers": len(selected)}
+        out: dict[str, Any] = {layer_key: len(selected)}
         if isinstance(src.get("layer_types"), list) and len(src["layer_types"]) == count:
             out["layer_types"] = [src["layer_types"][i] for i in selected]
         for list_field in ("mlp_only_layers", "ple_layer_ids"):

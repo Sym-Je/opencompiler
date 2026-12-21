@@ -326,8 +326,18 @@ def run_isolated_kernel_bench(
     if isinstance(bytes_moved, (int, float)) and bytes_moved > 0:
         microscope["cand_hbm_gbps"] = round(float(bytes_moved) / (max(1e-9, cand_med) * 1e3), 1)
         microscope["ref_hbm_gbps"] = round(float(bytes_moved) / (max(1e-9, ref_med) * 1e3), 1)
+    else:
+        # Auto-estimate lower-bound output traffic (bytes written) when `bytes_moved` is omitted
+        out_bytes = sum(t.numel() * t.element_size() for t in _flatten_outputs(cand_out) if isinstance(t, torch.Tensor))
+        if out_bytes > 0:
+            microscope["est_min_out_gbps"] = round(float(out_bytes) / (max(1e-9, cand_med) * 1e3), 1)
     if compile_audits:
         microscope["compile_audits"] = compile_audits[-4:]
+    used_cabi = any(a.get("cabi") for a in compile_audits)
+    if compile_s_accum > 15.0 and not used_cabi:
+        microscope["compile_hint"] = (
+            f"Cold load_inline build took {compile_s_accum:.1f}s; use context.compile_cuda_raw for ~3-4s C-ABI builds."
+        )
     return {
         "ok": bool(acc["passed"]),
         "accuracy": acc,

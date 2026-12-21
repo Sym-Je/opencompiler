@@ -1,13 +1,13 @@
-"""Lock-free shared GPFS CAS CUDA compilation isolator + ptxas & symbol auditor.
+"""Lock-free shared CAS CUDA compilation isolator + ptxas, occupancy, symbol & SASS auditor.
 
-Eliminates redundant nvcc recompilation across Fast and Slow B300 pods by storing
-ABI-keyed `.so` extensions in a shared content-addressed directory with atomic
-`<pid>_<tid>` staging + `os.replace()` (zero file locks, crash-safe across pods).
+Stores ABI-keyed `.so` extensions in a shared content-addressed directory with atomic
+`<pid>_<tid>` staging + `os.replace()` (zero file locks, crash-safe across processes/pods).
 
 Enforces static hardware hygiene before loading:
-- Exact target SM architecture (e.g. `sm_103a` on NVIDIA B300)
-- `ptxas` register spill / stack-frame audit (0 spills by default)
+- Exact target SM architecture auto-detected from the live GPU (or `OPENCOMPILER_CUDA_ARCH`)
+- `ptxas` register spill / stack-frame audit (0 spills by default) + SM occupancy & limiter
 - 0 `STB_GNU_UNIQUE` (`u`) symbols via `nm -D` (prevents reload symbol clashes)
+- Static SASS instruction mix via `cuobjdump --dump-sass` (zero privileges)
 """
 
 from __future__ import annotations
@@ -25,9 +25,8 @@ import threading
 import time
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
-DEFAULT_CAS_ROOT = Path("/gpfs/users/jixinpeng/opencompiler/cache/cas")
 _STDERR_LOCK = threading.Lock()
 _RAW_CDLL_CACHE: dict[str, ctypes.CDLL] = {}
 
@@ -37,11 +36,24 @@ _PTXAS_REG_RE = re.compile(r"Used\s+(\d+)\s+registers")
 _PTXAS_SMEM_RE = re.compile(r"(\d+)\s+bytes\s+smem")
 
 
+def default_cas_root() -> Path:
+    env_dir = os.environ.get("OPENCOMPILER_CAS_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    env_cache = os.environ.get("OPENCOMPILER_CACHE_DIR")
+    if env_cache:
+        return (Path(env_cache).expanduser() / "cas").resolve()
+    repo_root = Path(__file__).resolve().parents[3]
+    if (repo_root / "pyproject.toml").is_file():
+        return (repo_root / "cache" / "cas").resolve()
+    return (Path.cwd() / "cache" / "cas").resolve()
+
+
 def _estimate_occupancy(registers: int, smem_bytes: int, *, block_threads: int = 256) -> dict[str, Any]:
     """Estimate theoretical SM occupancy % & primary limiter (register vs smem) with zero privileges."""
     max_threads_sm = 2048
     max_regs_sm = 65536
-    max_smem_sm = 233472  # Default Hopper/Blackwell 228 KiB/SM; overridden by live device props if available
+    max_smem_sm = 233472
     try:
         import torch
 
@@ -49,16 +61,12 @@ def _estimate_occupancy(registers: int, smem_bytes: int, *, block_threads: int =
             props = torch.cuda.get_device_properties(0)
             max_threads_sm = int(getattr(props, "max_threads_per_multi_processor", max_threads_sm) or max_threads_sm)
             max_regs_sm = int(getattr(props, "regs_per_multiprocessor", max_regs_sm) or max_regs_sm)
-            max_smem_sm = int(
-                getattr(props, "shared_memory_per_multiprocessor", max_smem_sm) or max_smem_sm
-            )
+            max_smem_sm = int(getattr(props, "shared_memory_per_multiprocessor", max_smem_sm) or max_smem_sm)
     except Exception:
         pass
-    # Round registers per warp up to 256-register allocation granularity (standard NVIDIA architecture rule)
     warps_per_block = max(1, (block_threads + 31) // 32)
     regs_per_warp = ((max(1, registers) * 32 + 255) // 256) * 256
-    max_warps_by_regs = max_regs_sm // max(1, regs_per_warp)
-    blocks_by_regs = max_warps_by_regs // warps_per_block
+    blocks_by_regs = (max_regs_sm // max(1, regs_per_warp)) // warps_per_block
     blocks_by_threads = max_threads_sm // block_threads
     blocks_by_smem = (max_smem_sm // smem_bytes) if smem_bytes > 0 else blocks_by_threads
     active_blocks = max(0, min(blocks_by_regs, blocks_by_threads, blocks_by_smem))
@@ -78,23 +86,14 @@ def audit_sass_mix(so_path: Path) -> dict[str, Any]:
     if not Path(cuobjdump).is_file() or not so_path.is_file():
         return {"skipped": True}
     try:
-        proc = subprocess.run(
-            [cuobjdump, "--dump-sass", str(so_path)],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
+        proc = subprocess.run([cuobjdump, "--dump-sass", str(so_path)], capture_output=True, text=True, timeout=15, check=False)
         if proc.returncode != 0:
             return {"skipped": True}
         counts = {"mma_tensor": 0, "async_copy": 0, "global_mem": 0, "shared_mem": 0, "barrier": 0, "fp_alu": 0, "total_insns": 0}
         for line in proc.stdout.splitlines():
-            # SASS lines look like: /*0040*/  HMMA.16816.BF16 ...
             if "/*" not in line or "*/" not in line:
                 continue
             body = line.split("*/", 1)[1].strip()
-            if not body:
-                continue
             if body.startswith("@"):
                 parts = body.split(None, 1)
                 body = parts[1] if len(parts) > 1 else ""
@@ -120,8 +119,7 @@ def audit_sass_mix(so_path: Path) -> dict[str, Any]:
 
 
 def resolve_cuda_arch(arch: str | None = None) -> str:
-    env_arch = os.environ.get("OPENCOMPILER_CUDA_ARCH") or os.environ.get("IM_JIT_ARCH")
-    target = arch or env_arch
+    target = arch or os.environ.get("OPENCOMPILER_CUDA_ARCH")
     if not target:
         try:
             import torch
@@ -131,7 +129,10 @@ def resolve_cuda_arch(arch: str | None = None) -> str:
                 target = f"sm_{major}{minor}{'a' if major >= 9 else ''}"
         except Exception:
             pass
-    target = target or "sm_103a"
+    if not target:
+        raise RuntimeError(
+            "Unable to auto-detect CUDA architecture (no CUDA GPU available); set OPENCOMPILER_CUDA_ARCH (e.g. sm_90a)"
+        )
     if not re.fullmatch(r"sm_[0-9]{2,3}[af]?", target):
         raise ValueError(f"Invalid CUDA arch {target!r}")
     return target
@@ -143,7 +144,7 @@ def audit_ptxas_log(
     expected_arch: str | None = None,
     allow_spills: bool = False,
 ) -> dict[str, Any]:
-    """Parse `nvcc -Xptxas -v` output and audit register spills, stack frames, and arch."""
+    """Parse `nvcc -Xptxas -v` output and audit register spills, stack frames, occupancy, and arch."""
     kernels: list[dict[str, Any]] = []
     current: dict[str, Any] | None = None
     for line in (log_text or "").splitlines():
@@ -163,16 +164,15 @@ def audit_ptxas_log(
             continue
         if current is None:
             continue
-        m_st = _PTXAS_STACK_RE.search(line)
-        if m_st:
-            current["stack_bytes"] = int(m_st.group(1))
-            current["spill_stores"] = int(m_st.group(2))
-            current["spill_loads"] = int(m_st.group(3))
-        m_reg = _PTXAS_REG_RE.search(line)
-        if m_reg:
+        if m_st := _PTXAS_STACK_RE.search(line):
+            current["stack_bytes"], current["spill_stores"], current["spill_loads"] = (
+                int(m_st.group(1)),
+                int(m_st.group(2)),
+                int(m_st.group(3)),
+            )
+        if m_reg := _PTXAS_REG_RE.search(line):
             current["registers"] = int(m_reg.group(1))
-        m_sm = _PTXAS_SMEM_RE.search(line)
-        if m_sm:
+        if m_sm := _PTXAS_SMEM_RE.search(line):
             current["smem_bytes"] = int(m_sm.group(1))
     if current is not None:
         kernels.append(current)
@@ -190,7 +190,6 @@ def audit_ptxas_log(
                 f"{k['function']}: stack={k['stack_bytes']}B spill_st={k['spill_stores']}B spill_ld={k['spill_loads']}B"
             )
         if expected_arch and k["arch"] and k["arch"] != expected_arch:
-            # Allow sm_103 vs sm_103a prefix match only if expected didn't force 'a'
             if expected_arch.endswith("a") or not k["arch"].startswith(expected_arch):
                 violations.append(f"{k['function']}: arch={k['arch']} != expected {expected_arch}")
 
@@ -210,16 +209,8 @@ def audit_shared_object_symbols(so_path: Path) -> dict[str, Any]:
     if not nm or not so_path.is_file():
         return {"ok": True, "skipped": True, "gnu_unique_symbols": []}
     proc = subprocess.run([nm, "-D", "--defined-only", str(so_path)], capture_output=True, text=True, check=False)
-    unique_syms = []
-    for line in proc.stdout.splitlines():
-        parts = line.split()
-        if len(parts) >= 3 and parts[1] == "u":
-            unique_syms.append(parts[2])
-    return {
-        "ok": len(unique_syms) == 0,
-        "skipped": False,
-        "gnu_unique_symbols": unique_syms[:20],
-    }
+    unique_syms = [parts[2] for line in proc.stdout.splitlines() if len(parts := line.split()) >= 3 and parts[1] == "u"]
+    return {"ok": len(unique_syms) == 0, "skipped": False, "gnu_unique_symbols": unique_syms[:20]}
 
 
 def _abi_key(arch: str) -> str:
@@ -244,6 +235,89 @@ def _load_so_module(mod_name: str, so_path: Path) -> ModuleType:
     return mod
 
 
+def _compile_with_cas(
+    *,
+    prefix: str,
+    name: str,
+    abi: str,
+    target_arch: str,
+    key_payload: dict[str, Any],
+    mem_cache: dict[str, Any],
+    load_fn: Callable[[str, Path], Any],
+    build_fn: Callable[[str, Path], tuple[Path, str, Any | None]],
+    cache_root: Path | None,
+    allow_spills: bool,
+    extra_audit: dict[str, Any] | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Unified lock-free CAS compilation, static hygiene audit, and atomic publish pipeline."""
+    t0 = time.monotonic()
+    root = Path(cache_root).resolve() if cache_root is not None else default_cas_root()
+    digest = hashlib.sha256(json.dumps(key_payload, sort_keys=True).encode("utf-8")).hexdigest()[:24]
+    sym_name = f"{prefix}_{re.sub(r'[^a-zA-Z0-9_]', '_', name)}_{digest}"
+
+    if sym_name in mem_cache:
+        return mem_cache[sym_name], {"cache_hit": "memory", "digest": digest, "arch": target_arch, "elapsed_s": 0.0}
+
+    entry_dir = root / abi / digest
+    entry_dir.mkdir(parents=True, exist_ok=True)
+    final_so = entry_dir / f"{sym_name}.so"
+    meta_path = entry_dir / "audit.json"
+
+    if final_so.is_file():
+        audit = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+        loaded = load_fn(sym_name, final_so)
+        mem_cache[sym_name] = loaded
+        return loaded, {
+            "cache_hit": "cas_disk",
+            "digest": digest,
+            "arch": target_arch,
+            "so_path": str(final_so),
+            "audit": audit,
+            "elapsed_s": round(time.monotonic() - t0, 4),
+        }
+
+    stage = Path("/tmp/opencompiler-jit-stage") / f"{sym_name}_{os.getpid()}_{threading.get_ident()}"
+    stage.mkdir(parents=True, exist_ok=True)
+    try:
+        built_so, log_text, preloaded = build_fn(sym_name, stage)
+        ptxas_rep = audit_ptxas_log(log_text, expected_arch=target_arch, allow_spills=allow_spills)
+        sym_rep = audit_shared_object_symbols(built_so)
+        sass_rep = audit_sass_mix(built_so)
+        audit = {
+            "ptxas": ptxas_rep,
+            "symbols": sym_rep,
+            "sass_mix": sass_rep,
+            "arch": target_arch,
+            "digest": digest,
+            **(extra_audit or {}),
+        }
+        if not ptxas_rep["ok"]:
+            raise RuntimeError(f"ptxas 0-spill/arch audit failed: {ptxas_rep['violations']}")
+        if not sym_rep["ok"]:
+            raise RuntimeError(f"STB_GNU_UNIQUE symbol isolation failed: {sym_rep['gnu_unique_symbols']}")
+
+        tid = f"{os.getpid()}.{threading.get_ident()}"
+        tmp_so = entry_dir / f".{sym_name}.{tid}.so.tmp"
+        shutil.copy2(built_so, tmp_so)
+        os.replace(tmp_so, final_so)
+        tmp_meta = entry_dir / f".audit.{tid}.tmp"
+        tmp_meta.write_text(json.dumps(audit, indent=2), encoding="utf-8")
+        os.replace(tmp_meta, meta_path)
+
+        loaded = preloaded if preloaded is not None else load_fn(sym_name, final_so)
+        mem_cache[sym_name] = loaded
+        return loaded, {
+            "cache_hit": "miss_compiled",
+            "digest": digest,
+            "arch": target_arch,
+            "so_path": str(final_so),
+            "audit": audit,
+            "elapsed_s": round(time.monotonic() - t0, 4),
+        }
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
 def compile_cuda_cas(
     name: str,
     cuda_src: str,
@@ -256,52 +330,11 @@ def compile_cuda_cas(
     cache_root: Path | None = None,
     allow_spills: bool = False,
 ) -> tuple[ModuleType, dict[str, Any]]:
-    """Compile or fetch a PyTorch CUDA C++ extension via lock-free shared GPFS CAS."""
-    t0 = time.monotonic()
+    """Compile or fetch a PyTorch CUDA C++ extension via lock-free shared CAS."""
     target_arch = resolve_cuda_arch(arch)
     abi = _abi_key(target_arch)
-    root = Path(cache_root or os.environ.get("OPENCOMPILER_CAS_DIR", str(DEFAULT_CAS_ROOT))).resolve()
 
-    canonical = json.dumps(
-        {
-            "name": name,
-            "abi": abi,
-            "arch": target_arch,
-            "cuda_src": cuda_src,
-            "cpp_decl": cpp_decl,
-            "functions": list(functions or []),
-            "extra_cuda_cflags": list(extra_cuda_cflags),
-            "extra_cflags": list(extra_cflags),
-        },
-        sort_keys=True,
-    ).encode("utf-8")
-    digest = hashlib.sha256(canonical).hexdigest()[:24]
-    mod_name = f"oc_cas_{re.sub(r'[^a-zA-Z0-9_]', '_', name)}_{digest}"
-
-    if mod_name in sys.modules:
-        return sys.modules[mod_name], {"cache_hit": "memory", "digest": digest, "arch": target_arch, "elapsed_s": 0.0}
-
-    entry_dir = root / abi / digest
-    entry_dir.mkdir(parents=True, exist_ok=True)
-    final_so = entry_dir / f"{mod_name}.so"
-    meta_path = entry_dir / "audit.json"
-
-    if final_so.is_file():
-        audit = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
-        mod = _load_so_module(mod_name, final_so)
-        return mod, {
-            "cache_hit": "cas_disk",
-            "digest": digest,
-            "arch": target_arch,
-            "so_path": str(final_so),
-            "audit": audit,
-            "elapsed_s": round(time.monotonic() - t0, 4),
-        }
-
-    # Lock-free isolated staging dir in node-local /tmp (fast NVMe/tmpfs), atomic os.replace() to GPFS CAS
-    stage = Path("/tmp/opencompiler-jit-stage") / f"{mod_name}_{os.getpid()}_{threading.get_ident()}"
-    stage.mkdir(parents=True, exist_ok=True)
-    try:
+    def _build(mod_name: str, stage: Path) -> tuple[Path, str, ModuleType]:
         from torch.utils.cpp_extension import load_inline
 
         nvcc_flags = [
@@ -315,8 +348,6 @@ def compile_cuda_cas(
         ]
         c_flags = ["-O3", "-fPIC", "-fno-gnu-unique", *extra_cflags]
         os.environ.setdefault("MAX_JOBS", "4")
-
-        # Capture compiler stdout/stderr for ptxas audit via temporary build log
         log_file = stage / "ptxas_build.log"
         with _STDERR_LOCK:
             old_fd_err = os.dup(2)
@@ -336,37 +367,30 @@ def compile_cuda_cas(
                 finally:
                     os.dup2(old_fd_err, 2)
                     os.close(old_fd_err)
-
         built_so = Path(getattr(mod, "__file__", "") or (stage / f"{mod_name}.so"))
-        log_text = log_file.read_text(encoding="utf-8", errors="replace")
-        ptxas_rep = audit_ptxas_log(log_text, expected_arch=target_arch, allow_spills=allow_spills)
-        sym_rep = audit_shared_object_symbols(built_so)
-        sass_rep = audit_sass_mix(built_so)
-        audit = {"ptxas": ptxas_rep, "symbols": sym_rep, "sass_mix": sass_rep, "arch": target_arch, "digest": digest}
+        return built_so, log_file.read_text(encoding="utf-8", errors="replace"), mod
 
-        if not ptxas_rep["ok"]:
-            raise RuntimeError(f"ptxas 0-spill/arch audit failed: {ptxas_rep['violations']}")
-        if not sym_rep["ok"]:
-            raise RuntimeError(f"STB_GNU_UNIQUE symbol isolation failed: {sym_rep['gnu_unique_symbols']}")
-
-        # Atomically publish `.so` & `audit.json` to shared GPFS CAS for cross-tier reuse!
-        tmp_so = entry_dir / f".{mod_name}.{os.getpid()}.{threading.get_ident()}.so.tmp"
-        shutil.copy2(built_so, tmp_so)
-        os.replace(tmp_so, final_so)
-        tmp_meta = entry_dir / f".audit.{os.getpid()}.{threading.get_ident()}.tmp"
-        tmp_meta.write_text(json.dumps(audit, indent=2), encoding="utf-8")
-        os.replace(tmp_meta, meta_path)
-
-        return mod, {
-            "cache_hit": "miss_compiled",
-            "digest": digest,
+    return _compile_with_cas(
+        prefix="oc_cas",
+        name=name,
+        abi=abi,
+        target_arch=target_arch,
+        key_payload={
+            "name": name,
+            "abi": abi,
             "arch": target_arch,
-            "so_path": str(final_so),
-            "audit": audit,
-            "elapsed_s": round(time.monotonic() - t0, 4),
-        }
-    finally:
-        shutil.rmtree(stage, ignore_errors=True)
+            "cuda_src": cuda_src,
+            "cpp_decl": cpp_decl,
+            "functions": list(functions or []),
+            "extra_cuda_cflags": list(extra_cuda_cflags),
+            "extra_cflags": list(extra_cflags),
+        },
+        mem_cache=sys.modules,
+        load_fn=_load_so_module,
+        build_fn=_build,
+        cache_root=cache_root,
+        allow_spills=allow_spills,
+    )
 
 
 def compile_cuda_raw_cas(
@@ -378,63 +402,14 @@ def compile_cuda_raw_cas(
     cache_root: Path | None = None,
     allow_spills: bool = False,
 ) -> tuple[ctypes.CDLL, dict[str, Any]]:
-    """Ultra-fast (~4-6s cold vs ~45s load_inline) C-ABI nvcc compiler backed by GPFS CAS.
-
-    Compiles pure `extern "C"` CUDA C++ directly with `nvcc -shared` (zero `<torch/extension.h>`,
-    zero pybind11 header parsing) and returns a `ctypes.CDLL` + `ptxas`/`nm` audit dict.
-    Invoke kernels with `ctypes.c_void_p(t.data_ptr())` and `ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)`.
-    """
-    t0 = time.monotonic()
+    """Ultra-fast (~3-4s cold vs ~45s load_inline) pure C-ABI `nvcc -shared` compiler backed by CAS."""
     target_arch = resolve_cuda_arch(arch)
     abi = f"cabi-{target_arch}"
-    root = Path(cache_root or os.environ.get("OPENCOMPILER_CAS_DIR", str(DEFAULT_CAS_ROOT))).resolve()
 
-    canonical = json.dumps(
-        {
-            "kind": "cabi_v1",
-            "name": name,
-            "arch": target_arch,
-            "cuda_src": cuda_src,
-            "extra_cuda_cflags": list(extra_cuda_cflags),
-        },
-        sort_keys=True,
-    ).encode("utf-8")
-    digest = hashlib.sha256(canonical).hexdigest()[:24]
-    lib_name = f"oc_cabi_{re.sub(r'[^a-zA-Z0-9_]', '_', name)}_{digest}"
-
-    if lib_name in _RAW_CDLL_CACHE:
-        return _RAW_CDLL_CACHE[lib_name], {
-            "cache_hit": "memory",
-            "digest": digest,
-            "arch": target_arch,
-            "elapsed_s": 0.0,
-        }
-
-    entry_dir = root / abi / digest
-    entry_dir.mkdir(parents=True, exist_ok=True)
-    final_so = entry_dir / f"{lib_name}.so"
-    meta_path = entry_dir / "audit.json"
-
-    if final_so.is_file():
-        audit = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
-        lib = ctypes.CDLL(str(final_so))
-        _RAW_CDLL_CACHE[lib_name] = lib
-        return lib, {
-            "cache_hit": "cas_disk",
-            "digest": digest,
-            "arch": target_arch,
-            "so_path": str(final_so),
-            "audit": audit,
-            "elapsed_s": round(time.monotonic() - t0, 4),
-        }
-
-    nvcc = shutil.which("nvcc") or "/usr/local/cuda/bin/nvcc"
-    if not Path(nvcc).is_file():
-        raise FileNotFoundError(f"nvcc not found at {nvcc}")
-
-    stage = Path("/tmp/opencompiler-jit-stage") / f"{lib_name}_{os.getpid()}_{threading.get_ident()}"
-    stage.mkdir(parents=True, exist_ok=True)
-    try:
+    def _build(lib_name: str, stage: Path) -> tuple[Path, str, None]:
+        nvcc = shutil.which("nvcc") or "/usr/local/cuda/bin/nvcc"
+        if not Path(nvcc).is_file():
+            raise FileNotFoundError(f"nvcc not found at {nvcc}")
         cu_path = stage / f"{lib_name}.cu"
         built_so = stage / f"{lib_name}.so"
         cu_path.write_text(cuda_src, encoding="utf-8")
@@ -456,33 +431,24 @@ def compile_cuda_raw_cas(
         log_text = (proc.stdout or "") + "\n" + (proc.stderr or "")
         if proc.returncode != 0 or not built_so.is_file():
             raise RuntimeError(f"nvcc C-ABI compile failed (rc={proc.returncode}):\n{log_text[-2000:]}")
+        return built_so, log_text, None
 
-        ptxas_rep = audit_ptxas_log(log_text, expected_arch=target_arch, allow_spills=allow_spills)
-        sym_rep = audit_shared_object_symbols(built_so)
-        sass_rep = audit_sass_mix(built_so)
-        audit = {"ptxas": ptxas_rep, "symbols": sym_rep, "sass_mix": sass_rep, "arch": target_arch, "digest": digest, "cabi": True}
-
-        if not ptxas_rep["ok"]:
-            raise RuntimeError(f"ptxas 0-spill/arch audit failed: {ptxas_rep['violations']}")
-        if not sym_rep["ok"]:
-            raise RuntimeError(f"STB_GNU_UNIQUE symbol isolation failed: {sym_rep['gnu_unique_symbols']}")
-
-        tmp_so = entry_dir / f".{lib_name}.{os.getpid()}.{threading.get_ident()}.so.tmp"
-        shutil.copy2(built_so, tmp_so)
-        os.replace(tmp_so, final_so)
-        tmp_meta = entry_dir / f".audit.{os.getpid()}.{threading.get_ident()}.tmp"
-        tmp_meta.write_text(json.dumps(audit, indent=2), encoding="utf-8")
-        os.replace(tmp_meta, meta_path)
-
-        lib = ctypes.CDLL(str(final_so))
-        _RAW_CDLL_CACHE[lib_name] = lib
-        return lib, {
-            "cache_hit": "miss_compiled",
-            "digest": digest,
+    return _compile_with_cas(
+        prefix="oc_cabi",
+        name=name,
+        abi=abi,
+        target_arch=target_arch,
+        key_payload={
+            "kind": "cabi_v1",
+            "name": name,
             "arch": target_arch,
-            "so_path": str(final_so),
-            "audit": audit,
-            "elapsed_s": round(time.monotonic() - t0, 4),
-        }
-    finally:
-        shutil.rmtree(stage, ignore_errors=True)
+            "cuda_src": cuda_src,
+            "extra_cuda_cflags": list(extra_cuda_cflags),
+        },
+        mem_cache=_RAW_CDLL_CACHE,
+        load_fn=lambda _n, p: ctypes.CDLL(str(p)),
+        build_fn=_build,
+        cache_root=cache_root,
+        allow_spills=allow_spills,
+        extra_audit={"cabi": True},
+    )
