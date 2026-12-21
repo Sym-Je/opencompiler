@@ -450,6 +450,40 @@ class TestOpenCompilerCore(unittest.TestCase):
         res_bad = run_isolated_kernel_bench(bad_script)
         self.assertFalse(res_bad["ok"])
 
+    def test_trimmed_phase_timing_and_token_lock_lifecycle(self) -> None:
+        from opencompiler.engine.gpu_timing import PhaseTimingCollector
+        from opencompiler.engine.worker_server import MockEngineBackend, PersistentTierWorker
+
+        c = PhaseTimingCollector()
+        # 18 normal 5.0ms steps + 1 outlier 9.0ms + 1 outlier 1.0ms -> trimmed_mean must stay 5.0ms
+        for _ in range(18):
+            c.record("decode_graph", 8, 8, 0.005)
+        c.record("decode_graph", 8, 8, 0.009)
+        c.record("decode_graph", 8, 8, 0.001)
+        b = c.summary()["buckets"]["decode_graph/8/8"]
+        self.assertAlmostEqual(b["trimmed_mean_ms"], 5.0, places=4)
+        self.assertAlmostEqual(b["median_ms"], 5.0, places=4)
+
+        # Verify PersistentTierWorker toggles token_lock record -> off -> lock -> off cleanly
+        class _TrackingMock(MockEngineBackend):
+            def __init__(self) -> None:
+                super().__init__(tier="slow")
+                self.lock_history: list[str] = []
+
+            def set_token_lock(self, mode: str) -> dict:
+                self.lock_history.append(mode)
+                return {"ok": True, "mode": mode}
+
+        with tempfile.TemporaryDirectory() as td:
+            mb = _TrackingMock()
+            w = PersistentTierWorker(Path(td), "slow", mb, ["p1", "p2"], repetitions=3)
+            ok, out = w.execute_job({"action": "noop_calibration"})
+            self.assertTrue(ok)
+            self.assertIn("record", mb.lock_history)
+            self.assertIn("lock", mb.lock_history)
+            # Must always leave token_lock OFF after measurement so KV verification is never locked
+            self.assertEqual(mb.lock_history[-1], "off")
+
 
 if __name__ == "__main__":
     unittest.main()

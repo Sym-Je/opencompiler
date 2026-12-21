@@ -48,6 +48,11 @@ class PhaseTimingCollector:
         self.errors.clear()
 
     def summary(self) -> dict[str, Any]:
+        per_key_ms: dict[str, list[float]] = defaultdict(list)
+        for ev in self.events:
+            k = f"{ev['mode']}/{ev['batch_size']}/{ev['tokens']}"
+            per_key_ms[k].append(float(ev["seconds"]) * 1000.0)
+
         buckets = {}
         for key, m in sorted(self.moments.items()):
             n = int(m["n"])
@@ -55,15 +60,29 @@ class PhaseTimingCollector:
             var = max(0.0, (m["seconds2"] / n) - mean * mean) if n > 1 else 0.0
             std = math.sqrt(var)
             cv_pct = (std / mean * 100.0) if mean > 0 else 0.0
+            vals = per_key_ms.get(key)
+            if vals:
+                med_ms = statistics.median(vals)
+                if len(vals) >= 10:
+                    trim_k = max(1, len(vals) // 10)
+                    trimmed = sorted(vals)[trim_k:-trim_k]
+                    trim_mean_ms = statistics.mean(trimmed)
+                else:
+                    trim_mean_ms = mean * 1000.0
+            else:
+                med_ms = mean * 1000.0
+                trim_mean_ms = mean * 1000.0
             buckets[key] = {
                 "n": n,
                 "mean_ms": mean * 1000.0,
+                "median_ms": med_ms,
+                "trimmed_mean_ms": trim_mean_ms,
                 "std_ms": std * 1000.0,
                 "cv_pct": cv_pct,
                 "total_s": m["seconds"],
             }
         return {
-            "kind": "pure_gpu_phase_timing_v1",
+            "kind": "pure_gpu_phase_timing_v2",
             "total_events": sum(int(m["n"]) for m in self.moments.values()),
             "overflow": self.overflow,
             "errors": list(self.errors),

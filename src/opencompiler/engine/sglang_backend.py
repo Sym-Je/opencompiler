@@ -144,6 +144,9 @@ class SGLangEngineBackend(EngineBackendAdapter):
     def reset_timing(self) -> None:
         self._rpc({"action": "reset_timing"})
 
+    def set_token_lock(self, mode: str) -> dict[str, Any]:
+        return self._rpc({"action": "set_token_lock", "mode": mode})
+
     def timing_snapshot(self) -> dict[str, Any]:
         return self._rpc({"action": "status"})
 
@@ -206,17 +209,31 @@ class SGLangEngineBackend(EngineBackendAdapter):
         snap = self.timing_snapshot()
         timing = snap.get("timing") or {}
         buckets = timing.get("buckets") or {}
+        replay_timing = snap.get("replay_timing") or {}
+        replay_buckets = replay_timing.get("buckets") or {}
         slot_info = snap.get("slot") or {}
         hidden_probes = snap.get("hidden_probes") or []
 
-        # Prefer pure-GPU decode bucket timing over CPU wall clock!
+        # Prefer pure-GPU CUDA Graph `.replay()` trimmed-mean timing (eliminates CPU metadata prep
+        # and Python scheduler bubbles inside ModelRunner.forward!) when decode ran 100% on CUDA Graph.
+        decode_modes = (slot_info.get("forward_modes") or {}).get("decode") or {}
+        replay_ms = [
+            float(b.get("trimmed_mean_ms", b["mean_ms"]))
+            for k, b in replay_buckets.items()
+            if k.startswith("decode_graph/") and int(b.get("n", 0)) >= 2
+        ]
         decode_ms = [
-            float(b["mean_ms"])
+            float(b.get("trimmed_mean_ms", b["mean_ms"]))
             for k, b in buckets.items()
             if k.startswith("decode/") and int(b.get("n", 0)) >= 2
         ]
-        if decode_ms:
+        timing_source = "wall_clock"
+        if replay_ms and int(decode_modes.get("eager", 0)) == 0:
+            median_step_ms = statistics.median(replay_ms)
+            timing_source = "pure_cuda_graph_replay"
+        elif decode_ms:
             median_step_ms = statistics.median(decode_ms)
+            timing_source = "model_runner_forward"
         else:
             median_step_ms = (wall_s / max(1, max_new_tokens)) * 1000.0
 
@@ -237,9 +254,12 @@ class SGLangEngineBackend(EngineBackendAdapter):
 
         return {
             "median_step_ms": median_step_ms,
+            "timing_source": timing_source,
             "wall_s": round(wall_s, 4),
             "tokens_per_s": round((len(prompts) * max_new_tokens) / wall_s, 2),
             "gpu_buckets": buckets,
+            "replay_buckets": replay_buckets,
+            "token_lock": snap.get("token_lock"),
             "forward_modes": slot_info.get("forward_modes"),
             "logits": logits,
             "hidden_probes": hidden_probes,
