@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Co-locate Fast Tier (GPUs 0..k-1) + Slow Tier (GPUs k..2k-1) on a single 2k-GPU node.
+
+Implements TKCC §5.2's 2x-replica dual-tier persistent engine inside one resident 8-GPU pod:
+  - Fast Tier: GPUs 0..k-1 (subset of layers, CUPTI profiling, bench_kernel, IMA crash isolation)
+  - Slow Tier: GPUs k..2k-1 (full model, ultra-low-variance pure timing oracle)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def _kill_proc(p: subprocess.Popen | None) -> None:
+    if p is None or p.poll() is not None:
+        return
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        p.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Launch co-located Fast + Slow persistent tiers on one multi-GPU node")
+    ap.add_argument("--config", type=Path, required=True)
+    ap.add_argument("--runtime-dir", type=Path, required=True)
+    ap.add_argument("--prompts-json", type=Path, required=True)
+    ap.add_argument("--repetitions", type=int, default=5)
+    ap.add_argument("--max-new-tokens", type=int, default=32)
+    a = ap.parse_args()
+
+    cfg = json.loads(a.config.read_text(encoding="utf-8"))
+    par = cfg.get("parallelism") or {}
+    g = int(par.get("gpus") or par.get("tp_size") or 4)
+    tp = int(par.get("tp_size") or g)
+    ep = int(par.get("ep_size") or 1)
+    dp = int(par.get("dp_size") or 1)
+    dpa = bool(par.get("enable_dp_attention") or False)
+    fast_layers = int(cfg.get("fast_layers") or 12)
+    mem_frac = float(cfg.get("mem_fraction") or 0.85)
+    model_path = str(cfg["model_path"])
+    tiers = list(cfg.get("tiers") or ["fast", "slow"])
+
+    repo_root = Path(__file__).resolve().parents[1]
+    run_tier_py = repo_root / "scripts" / "run_tier.py"
+    log_dir = a.runtime_dir / "supervisors" / "gpu8" / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    def _build_cmd(tier: str) -> list[str]:
+        cmd = [
+            sys.executable,
+            str(run_tier_py),
+            "--tier",
+            tier,
+            "--runtime-dir",
+            str(a.runtime_dir),
+            "--model-path",
+            model_path,
+            "--tp-size",
+            str(tp),
+            "--ep-size",
+            str(ep),
+            "--dp-size",
+            str(dp),
+            "--fast-layers",
+            str(fast_layers),
+            "--mem-fraction",
+            str(mem_frac),
+            "--prompts-json",
+            str(a.prompts_json),
+            "--repetitions",
+            str(a.repetitions),
+            "--max-new-tokens",
+            str(a.max_new_tokens),
+            "--config",
+            str(a.config),
+        ]
+        if dpa:
+            cmd.append("--enable-dp-attention")
+        return cmd
+
+    procs: dict[str, subprocess.Popen] = {}
+    files = []
+    stop = False
+
+    def _sig(_signum, _frame):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, _sig)
+    signal.signal(signal.SIGINT, _sig)
+
+    base_env = os.environ.copy()
+    base_env["PYTHONPATH"] = f"{repo_root / 'src'}:{base_env.get('PYTHONPATH', '')}".rstrip(":")
+    base_env["PYTHONUNBUFFERED"] = "1"
+
+    gpu_slices = (
+        {"fast": ",".join(str(i) for i in range(0, g)), "slow": ",".join(str(i) for i in range(g, 2 * g))}
+        if len(tiers) == 2
+        else {tiers[0]: ",".join(str(i) for i in range(0, g))}
+    )
+
+    try:
+        for tier in tiers:
+            env = dict(base_env)
+            env["CUDA_VISIBLE_DEVICES"] = gpu_slices[tier]
+            lf = (log_dir / f"tier_{tier}_{cfg.get('campaign_name', 'run')}.log").open("ab")
+            files.append(lf)
+            cmd = _build_cmd(tier)
+            print(f"[dual-tier] starting tier={tier} GPUs={gpu_slices[tier]} cmd={' '.join(cmd)}", flush=True)
+            procs[tier] = subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+            # Stagger slightly so Fast & Slow don't spike CPU/GPFS simultaneously at second 0
+            time.sleep(3.0)
+
+        while not stop:
+            for tier, p in list(procs.items()):
+                rc = p.poll()
+                if rc is not None:
+                    print(f"[dual-tier] tier={tier} exited rc={rc}; restarting in 5s", flush=True)
+                    time.sleep(5.0)
+                    if stop:
+                        break
+                    env = dict(base_env)
+                    env["CUDA_VISIBLE_DEVICES"] = gpu_slices[tier]
+                    lf = (log_dir / f"tier_{tier}_{cfg.get('campaign_name', 'run')}.log").open("ab")
+                    files.append(lf)
+                    procs[tier] = subprocess.Popen(_build_cmd(tier), env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+            time.sleep(2.0)
+    finally:
+        for p in procs.values():
+            _kill_proc(p)
+        for f in files:
+            try:
+                f.close()
+            except Exception:
+                pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

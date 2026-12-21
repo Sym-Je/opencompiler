@@ -87,7 +87,10 @@ class SGLangEngineBackend(EngineBackendAdapter):
             engine_kwargs["ep_size"] = self.ep_size
         if self.enable_dp_attention:
             engine_kwargs["enable_dp_attention"] = True
-            engine_kwargs["dp_size"] = max(self.dp_size, self.tp_size)
+            engine_kwargs["dp_size"] = self.dp_size if self.dp_size > 1 else self.tp_size
+
+        # Distinct internal ports so Fast (GPU 0..k-1) and Slow (GPU k..2k-1) can co-reside on one multi-GPU node
+        engine_kwargs.setdefault("port", 30100 if tier == "fast" else 31100)
 
         if tier == "fast":
             cfg = json.loads((Path(self.model_path) / "config.json").read_text(encoding="utf-8"))
@@ -95,12 +98,18 @@ class SGLangEngineBackend(EngineBackendAdapter):
             total_layers = int(tc.get("num_hidden_layers") or tc.get("num_layers") or tc.get("n_layer"))
             if fast_num_layers < total_layers:
                 block_sz = int(tc.get("full_attention_interval", 1) or 1)
-                req_ids = list(tc.get("ple_layer_ids") or [])
+                req_ids: list[int] = []
+                for k, v in tc.items():
+                    if k.endswith("_layer_ids") and isinstance(v, list):
+                        req_ids.extend(int(i) for i in v if isinstance(i, int))
+                    elif k.endswith("_layer_id") and isinstance(v, int):
+                        req_ids.append(int(v))
                 selected = default_fast_layer_ids(
                     total_layers, target_count=fast_num_layers, block_size=block_sz, required_ids=req_ids
                 )
-                self.subset_manifest = configure_fast_subset_env(self.model_path, selected)
-                engine_kwargs["json_model_override_args"] = json.dumps(self.subset_manifest["overrides"])
+                if len(selected) < total_layers:
+                    self.subset_manifest = configure_fast_subset_env(self.model_path, selected)
+                    engine_kwargs["json_model_override_args"] = json.dumps(self.subset_manifest["overrides"])
 
         if extra_engine_kwargs:
             engine_kwargs.update(extra_engine_kwargs)

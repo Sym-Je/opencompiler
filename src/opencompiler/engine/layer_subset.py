@@ -55,8 +55,11 @@ def default_fast_layer_ids(
             selected.extend(range(b * block_size, (b + 1) * block_size))
         return selected
 
+    base_set = {0, num_layers - 1} | {int(i) for i in required_ids}
+    if len(base_set) >= target_count:
+        return sorted(base_set)
     step = (num_layers - 1) / (target_count - 1)
-    selected_set = {round(i * step) for i in range(target_count)} | {0, num_layers - 1} | {int(i) for i in required_ids}
+    selected_set = base_set | {round(i * step) for i in range(target_count)}
     return sorted(selected_set)
 
 
@@ -82,11 +85,22 @@ def build_subset_manifest(config: dict[str, Any], selected: list[int]) -> dict[s
 
     def _remap_text_block(src: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {layer_key: len(selected)}
-        if isinstance(src.get("layer_types"), list) and len(src["layer_types"]) == count:
-            out["layer_types"] = [src["layer_types"][i] for i in selected]
-        for list_field in ("mlp_only_layers", "ple_layer_ids"):
-            if isinstance(src.get(list_field), list):
-                out[list_field] = [mapping[i] for i in src[list_field] if i in mapping]
+        # Remap any per-layer array of length `count` (e.g. layer_types, compress_ratios)
+        for k, v in src.items():
+            if isinstance(v, list) and len(v) == count and not k.endswith("_layer_ids"):
+                out[k] = [v[i] for i in selected]
+        # Remap any layer-index list (`*_layer_ids` and `mlp_only_layers`)
+        for k, v in src.items():
+            if (k == "mlp_only_layers" or k.endswith("_layer_ids")) and isinstance(v, list):
+                kept_pairs = [(idx, mapping[i]) for idx, i in enumerate(v) if isinstance(i, int) and i in mapping]
+                out[k] = [new_i for _, new_i in kept_pairs]
+                # Keep parallel per-engram-layer tables aligned if present
+                if k == "engram_layer_ids" and isinstance(src.get("engram_num_embeddings"), list) and len(src["engram_num_embeddings"]) == len(v):
+                    out["engram_num_embeddings"] = [src["engram_num_embeddings"][idx] for idx, _ in kept_pairs]
+        # Remap scalar `*_layer_id` pointers (e.g. candidate_source_layer_id)
+        for k, v in src.items():
+            if k.endswith("_layer_id") and isinstance(v, int) and v in mapping:
+                out[k] = mapping[v]
         return out
 
     if "text_config" in config and isinstance(config["text_config"], dict):
