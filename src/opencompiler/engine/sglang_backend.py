@@ -82,6 +82,7 @@ class SGLangEngineBackend(EngineBackendAdapter):
             # Disable prefill CUDA graphs on persistent hot-reload tiers so prefill always
             # executes the live candidate forward and never collides with decode graph pool teardown.
             "disable_prefill_cuda_graph": True,
+            "log_level": "info",
         }
         if self.ep_size > 1:
             engine_kwargs["ep_size"] = self.ep_size
