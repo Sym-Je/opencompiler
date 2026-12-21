@@ -1,0 +1,24 @@
+{
+  "target": "DeepSeek-v4.1-TP4-DP2-Joint",
+  "model_path": "/gpfs/shared_data/models/nex-agi/Nex-IC",
+  "hardware": "4xB300-Fast + 4xB300-Slow (TP=4, EP=1, DP-Attn=2, 8xB300 dual-tier)",
+  "tiers": ["fast", "slow"],
+  "parallelism": {
+    "gpus": 4,
+    "tp_size": 4,
+    "ep_size": 1,
+    "dp_size": 2,
+    "enable_dp_attention": true
+  },
+  "fast_layers": 10,
+  "mem_fraction": 0.88,
+  "objective": {
+    "mode": "joint",
+    "batch_sizes": [1, 8, 32],
+    "context_len": 4096,
+    "prefill_weight": 0.3,
+    "prefill_min_speedup": 0.95
+  },
+  "sglang_source_root": "/gpfs/users/jixinpeng/opencompiler/runtime/sglang_src",
+  "campaign_name": "deepseek_v41_tp4_dp2_joint"
+}

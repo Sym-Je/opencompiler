@@ -860,17 +860,20 @@ class TestOpenCompilerCore(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            res = select_topk_configs(moe_dir, max_gpus=8, top_k=3, batch_sizes=(1, 8, 32), prefill_weight=0.3)
+            res = select_topk_configs(moe_dir, total_gpus=8, two_tier=True, top_k=3, batch_sizes=(1, 8, 32), prefill_weight=0.3)
             self.assertEqual(res["schema"], "opencompiler_cost_model_v2_tiered")
+            # TKCC §5.2 2x-replica dual-tier rule: 8 total GPUs -> max_replica_gpus = 4 (4 Fast + 4 Slow)!
+            self.assertEqual(res["objective"]["max_replica_gpus"], 4)
+            self.assertEqual(res["objective"]["tier_mode"], "two_tier_2x_replica")
             funnel = res["funnel"]
-            # Layer 0 explores full admissible space (incl. hybrid EPxTP and DP-Attention)
-            self.assertGreaterEqual(funnel["layer0_admissible_count"], 15)
+            # Layer 0 explores full 1..4 GPU admissible space (incl. hybrid EPxTP and DP-Attention)
+            self.assertGreaterEqual(funnel["layer0_admissible_count"], 10)
             # Layer 1 prunes HBM-infeasible 1-GPU configs
             self.assertIn("tp1", funnel["layer1_pruned_hbm"])
-            # Layer 2 -> Layer 3 narrows funnel monotonically down to Top-k
+            # Layer 2 -> Layer 3 narrows funnel monotonically down to Top-k (all 4-GPU replicas)
             self.assertGreaterEqual(funnel["layer1_survivor_count"], funnel["layer2_tier1_kept_count"])
             self.assertEqual(len(res["topk"]), 3)
-            self.assertTrue(all(x["fits_hbm"] and "tier1_theoretical" in x for x in res["topk"]))
+            self.assertTrue(all(x["fits_hbm"] and x["config"]["gpus"] == 4 and "tier1_theoretical" in x for x in res["topk"]))
             # Layer 4 attaches Tier-3 E2E baseline and computes software-immaturity headroom
             l4 = attach_tier3_e2e(res, {res["topk"][0]["label"]: {"decode_geomean_ms": 12.0, "prefill_ms": 180.0}})
             self.assertEqual(len(l4["layer4_tier3_e2e_audit"]), 1)

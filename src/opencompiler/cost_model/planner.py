@@ -885,7 +885,9 @@ def _rank_with_chip_tiebreak(rows: list[dict[str, Any]], key: str, epsilon: floa
 def select_topk_configs(
     model_path: str | Path,
     *,
-    max_gpus: int = 8,
+    max_gpus: int | None = None,
+    total_gpus: int = 8,
+    two_tier: bool = True,
     top_k: int = 3,
     batch_sizes: tuple[int, ...] = (1, 8, 32),
     context_len: int = 4096,
@@ -896,21 +898,34 @@ def select_topk_configs(
     tier1_hw: HardwareSpec | None = None,
     tier2_hw: HardwareSpec | None = None,
     hw: HardwareSpec | None = None,  # alias for tier2_hw (backwards-compatible)
-    rank_by: str = "joint_perf_score",
+    rank_by: str = "per_gpu_efficiency",
     tier1_keep_count: int | None = None,
     chip_tiebreak_eps: float = 0.02,
     empirical_pi: list[float] | None = None,
 ) -> dict[str, Any]:
     """Run the 4-layer paper Cost Model funnel:
-    Layer 0 (Admissible Space) -> Layer 1 (HBM + SLA Pruning) ->
-    Layer 2 (Tier-1 Theoretical Ceiling) -> Layer 3 (Tier-2 Measured Micro/Collective Calibration) -> Top-k.
+    Layer 0 (Admissible Space, respecting 2x-replica dual-tier cap `max_replica_gpus = total_gpus // 2` when `two_tier=True`) ->
+    Layer 1 (HBM + SLA Pruning) -> Layer 2 (Tier-1 Theoretical Ceiling) ->
+    Layer 3 (Tier-2 Measured Micro/Collective Calibration) -> Top-k.
     """
     hw_t1 = tier1_hw or b300_theoretical_spec()
     hw_t2 = tier2_hw or hw or b300_measured_spec()
     model = model_spec_from_hf_config(model_path)
 
+    # TKCC §5.2: Dual-tier persistent engine uses 2x the replica size (1 Fast + 1 Slow replica).
+    # Automatically cap replica size at total_gpus // 2 when two_tier=True (falling back to total_gpus if nothing fits HBM).
+    if max_gpus is not None:
+        effective_max_gpus = max_gpus
+        tier_mode = "explicit"
+    elif two_tier and total_gpus >= 2:
+        effective_max_gpus = total_gpus // 2
+        tier_mode = "two_tier_2x_replica"
+    else:
+        effective_max_gpus = total_gpus
+        tier_mode = "single_tier"
+
     # Layer 0: Admissible Search Space
-    l0_cfgs = admissible_configs(model, max_gpus=max_gpus)
+    l0_cfgs = admissible_configs(model, max_gpus=effective_max_gpus)
 
     # Layer 1 + Layer 2: Evaluate all Layer-0 configs at Tier-1 (theoretical ceiling)
     t1_all = [
@@ -928,6 +943,26 @@ def select_topk_configs(
         )
         for cfg in l0_cfgs
     ]
+    # Auto-fallback to full total_gpus (single-tier) if model weights cannot fit in half the cluster
+    if max_gpus is None and two_tier and not any(e["fits_hbm"] for e in t1_all) and effective_max_gpus < total_gpus:
+        effective_max_gpus = total_gpus
+        tier_mode = "single_tier_hbm_fallback"
+        l0_cfgs = admissible_configs(model, max_gpus=effective_max_gpus)
+        t1_all = [
+            evaluate_config_at_tier(
+                hw_t1,
+                model,
+                cfg,
+                batch_sizes=batch_sizes,
+                isl=context_len,
+                osl=osl,
+                prefill_weight=prefill_weight,
+                ttft_sla_s=ttft_sla_s,
+                decode_tps_sla=decode_tps_sla,
+                empirical_pi=empirical_pi,
+            )
+            for cfg in l0_cfgs
+        ]
     cfg_by_label = {c.label: c for c in l0_cfgs}
 
     # Layer 1 Pruning: HBM fit + SLA feasibility (fall back to HBM-only if strict SLA eliminates everything)
@@ -982,6 +1017,9 @@ def select_topk_configs(
         "hardware_tier2": asdict(hw_t2),
         "objective": {
             "rank_by": rank_by,
+            "total_gpus": total_gpus,
+            "max_replica_gpus": effective_max_gpus,
+            "tier_mode": tier_mode,
             "batch_sizes": list(batch_sizes),
             "isl": context_len,
             "osl": osl,
@@ -1064,7 +1102,9 @@ def attach_tier3_e2e(
 def main() -> int:
     p = argparse.ArgumentParser(description="OpenCompiler 4-layer model-agnostic parallelism Cost Model (TKCC §4.3)")
     p.add_argument("--model-path", required=True)
-    p.add_argument("--max-gpus", type=int, default=8)
+    p.add_argument("--total-gpus", type=int, default=8, help="Total available GPUs (dual-tier caps replica at total_gpus // 2)")
+    p.add_argument("--max-gpus", type=int, default=None, help="Explicit max GPUs per replica (overrides --total-gpus/--two-tier)")
+    p.add_argument("--single-tier", action="store_true", help="Disable 2x-replica dual-tier cap (allow replica up to total-gpus)")
     p.add_argument("--top-k", type=int, default=3)
     p.add_argument("--batch-sizes", default="1,8,32")
     p.add_argument("--context-len", type=int, default=4096)
@@ -1073,7 +1113,7 @@ def main() -> int:
     p.add_argument("--ttft-sla-s", type=float, default=1.5)
     p.add_argument("--decode-tps-sla", type=float, default=40.0)
     p.add_argument("--tier2-hw-json", type=Path, default=None, help="Measured Tier-2 hardware spec JSON")
-    p.add_argument("--rank-by", choices=("joint_perf_score", "tpm", "per_gpu_efficiency"), default="joint_perf_score")
+    p.add_argument("--rank-by", choices=("per_gpu_efficiency", "tpm", "joint_perf_score"), default="per_gpu_efficiency")
     p.add_argument("--out", type=Path, default=None)
     a = p.parse_args()
     bs = tuple(int(x.strip()) for x in a.batch_sizes.split(",") if x.strip())
@@ -1081,6 +1121,8 @@ def main() -> int:
     res = select_topk_configs(
         a.model_path,
         max_gpus=a.max_gpus,
+        total_gpus=a.total_gpus,
+        two_tier=not a.single_tier,
         top_k=a.top_k,
         batch_sizes=bs,
         context_len=a.context_len,
@@ -1094,7 +1136,7 @@ def main() -> int:
     if a.out:
         a.out.parent.mkdir(parents=True, exist_ok=True)
         a.out.write_text(json.dumps(res, indent=2), encoding="utf-8")
-    print(json.dumps({"model": res["model"]["name"], "weights_gb": res["model"]["total_weights_gb"], "funnel": res["funnel"]}, indent=2))
+    print(json.dumps({"model": res["model"]["name"], "weights_gb": res["model"]["total_weights_gb"], "objective": res["objective"], "funnel": res["funnel"]}, indent=2))
     return 0
 
 
