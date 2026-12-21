@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "id": "c-9ea51a0dd8a0",
+  "entrypoint": "forward.py",
+  "content_sha256": "55add50d81f24a55e151868ae2ec82d9bacde10f2ccabae24cb83dbd1555642d",
+  "files": {
+    "dense_gemm_512b_evict_cuda.py": "0512bbc73a1f9b364c747040d3aaadb6974f6a2917ea5fecde6d1894dca97c41",
+    "forward.py": "eaef633e1e8673451db74794747faf7864004664559e3ce391fb9826db097bfa",
+    "gdn_3in1_highbw_v2_cuda.py": "55ae46981bc0da54d0a2590e1bb37ea80c97fc0d79bb039baa56a6c4ba9ab1a0",
+    "gdn_3in1_v4_1024t_cuda.py": "d03df938021b44f44720188ca776b0ab74dbb34062f69bcac192d6b34ccce8f5",
+    "gdn_kernels.py": "ade73d49fbd98859f037a94a77331040631d194d49e5ffd4ae116143b5ba2f7e",
+    "hc_kernels.py": "bf57b7c77029b2c34b7a9638634dd60db62646f05eadf69fba05fd8213dc013a",
+    "hc_mix_v8_8w_fused_router_cuda.py": "1ad89f3c7ab5eeaa8f9f5cee8ff4ec87acb13dba8dd127420917dd3b4e901784",
+    "hc_mix_v8_evict_cuda.py": "625dabd70d2cdc9eb56694d0dd1a347f3c1c57fdac01f0e90fc7d892f92bd047",
+    "hc_mix_v9_super_cuda.py": "be4957cdc9dda264ba248d7fb5dfe95ea0b7343feb25fb0c724ba0dad16507d8",
+    "hc_v8_combine_cuda.py": "f176981abe086ef37080a97c8701764bfc14a6b578711c7b107f313088bd2e6a",
+    "moe_direct_v9_cuda.py": "8a68cd5f6e4af4ff3eb41a8943948805b19556be2f7c67ec0a62b9545ead3cd5",
+    "moe_route_v11_redux_cuda.py": "2d59b9551533f478ff4a223a138244b70799f14d3fd8f15535a15abff645b6fe",
+    "moe_route_v11_redux_fp32_cuda.py": "7b23c8912d3b1632e639ca8f773eb593f6f34bb273e12f93460ee1b898d672eb",
+    "moe_route_v19_sgbuf_cuda.py": "2bdbdd7ffa1b8c19c07651fc1e836068c8328483ab9a65590170b538ea456dd0",
+    "moe_v14_ultra_cuda.py": "a38ca81b0d9b9cf96a95414b90cadd7c1721205bf060b597b4f89cf491fb153f",
+    "moe_v19_fused_shared_cuda.py": "0c5bd619d8dfa15db027355fc89bbf434882b3476b53bd48a29e88889e8c2824",
+    "moe_v23_multislice_tma_cuda.py": "6ba9de3c68ece8bc68381d48dfe2f56cd425ed0ba3b04f5f26b3aa4cfee3786e",
+    "qsa_direct_v3_cuda.py": "49a94768cbae08383eb83d951a1f11a73fadd7c13d32ee5298a3991c84555e49",
+    "qsa_direct_v4_cuda.py": "c2f3440efa1b0a52c1bd9e36f312cbcee3cd170ac68aa7b2c633bbf850ca5c39",
+    "qsa_indexer_cuda.py": "649a3d936d7b95f1b08d6bf7fdc2286efb132c7ee9e873b87d6007272ff8fda3",
+    "qsa_qprep_kcomp_fp32_cuda.py": "78773b334780bd3b6b032cbdc60f64ffaaa323cbe736a1d526f7572a8ef9e30c"
+  },
+  "meta": {
+    "worker": "neon-w3",
+    "published_at": 1797839505.243,
+    "parents": [
+      "c-b123bcafa274"
+    ]
+  }
+}
