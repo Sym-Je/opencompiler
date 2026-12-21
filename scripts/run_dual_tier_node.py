@@ -115,14 +115,14 @@ def main() -> int:
     )
 
     def _wait_tier_ready(tier: str, started_at: float, proc: subprocess.Popen, timeout_s: float = 420.0) -> bool:
-        ep = a.runtime_dir / "endpoints" / f"{tier}.json"
+        ep_path = a.runtime_dir / "endpoints" / f"{tier}.json"
         deadline = time.time() + timeout_s
         while not stop and time.time() < deadline:
             if proc.poll() is not None:
                 return False
-            if ep.is_file():
+            if ep_path.is_file():
                 try:
-                    data = json.loads(ep.read_text(encoding="utf-8"))
+                    data = json.loads(ep_path.read_text(encoding="utf-8"))
                     if data.get("status") == "ready" and float(data.get("heartbeat_at") or 0.0) > started_at:
                         return True
                 except Exception:
@@ -133,9 +133,9 @@ def main() -> int:
     try:
         # Clear stale endpoint files from any prior model/run
         for tier in tiers:
-            ep = a.runtime_dir / "endpoints" / f"{tier}.json"
+            ep_path = a.runtime_dir / "endpoints" / f"{tier}.json"
             try:
-                ep.unlink(missing_ok=True)
+                ep_path.unlink(missing_ok=True)
             except Exception:
                 pass
 
