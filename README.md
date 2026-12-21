@@ -35,6 +35,11 @@ Full report: **[`docs/REPRODUCTION_REPORT.md`](docs/REPRODUCTION_REPORT.md)** ·
 
 - **v3.2 `joint` All-Time 40L Champion `c-6f155097cbc6`** (3h campaign, `objective = Prefill^0.3 × Decode_GeoMean(B1, B8, B32)^0.7`, [`v32_joint_truth_audit_unseen_e2e.json`](results/qwen4_35b_b300/v32_joint_truth_audit_unseen_e2e.json)):
   - **Slow 40L Objective Score**: **`1.4721×`** (`CV = 0.092%`) — **Cold Prefill `1.3230×`** (`-398 ms`), **Multi-BS Decode GeoMean `1.5411×`** (`B1 = 1.5404×`, `B8 = 1.5975×`, **`B32 = 1.4872×`** vs `1.1701×` in v3!)
+  - **Official AgentX Multi-Turn Production HTTP SSE Benchmark** (`python3 -m sglang.launch_server` with zero-patch `OPENCOMPILER_CHAMPION_DIR`, `/gpfs/shared_data/maas/agentx-kit/agentx-sweep-traces`, [`v32_agentx_ab_benchmark.json`](results/qwen4_35b_b300/v32_agentx_ab_benchmark.json), `0.0%` errors across `1,989` live requests):
+    - **`C=1`**: Output TPS `105.7 → 142.6` (**`1.348×`**), Per-User TPS `276.2 → 423.4` (**`1.533×`**), TTFT p50 `118.3 → 95.6 ms` (**`1.238×`**), ITL p50 `3.66 → 2.40 ms` (**`1.526×`**)
+    - **`C=8`**: Output TPS `283.2 → 353.8` (**`1.249×`**), Per-User TPS `59.3 → 76.6` (**`1.292×`**), TTFT p50/p90 `226/375 → 184/270 ms`, ITL p50 `5.45 → 3.77 ms` (**`1.446×`**)
+    - **`C=16`**: Output TPS `389.4 → 500.9` (**`1.286×`**), TTFT p50/p90 `230/789 → 182/440 ms` (**p90 `1.79×`**), ITL p50 `7.05 → 5.72 ms` (**`1.232×`**)
+    - **`C=32`**: Output TPS `540.3 → 713.1` (**`1.320×`**), TTFT p50/p90 `233/1,253 → 181/646 ms` (**p90 `1.94×`**), ITL p50 `9.66 → 7.37 ms` (**`1.310×`**)
   - **100% Unseen Held-Out Dec-14 Variable-Length Blind Audit** (64 reqs, `1k–64k` chars, 0% train overlap, `B=1..64 × L=1k..4k` via `python3 -m opencompiler.eval.audit`):
     - **Cold Prefill GeoMean**: **`1.3207×`** (`1.200×–1.399×` across all 7 cells)
     - **Pure Decode GeoMean**: **`1.4361×`** (`B1: 1.547×`, `B8: 1.677×`, `B16: 1.370×`, **`B32: 1.422×`**, `B64: 1.140×`)

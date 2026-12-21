@@ -788,6 +788,35 @@ class TestOpenCompilerCore(unittest.TestCase):
             sub_bk = tools.call("bench_kernel", {"script_path": "k.py"})
             self.assertEqual(sub_bk["tier"], "slow")
 
+            # Production auto-load hook (`OPENCOMPILER_CHAMPION_DIR`) binds champion before CUDA graph capture
+            import os
+            from opencompiler.engine.plugin import _load_production_champion_if_configured
+
+            model = FakeModel()
+            runner = SimpleNamespace(model=model, token_to_kv_pool=None, tp_rank=0)
+            p_src = tdp / "prod_src"
+            p_src.mkdir()
+            (p_src / "forward.py").write_text(
+                "def build(ctx):\n"
+                "    class _P:\n"
+                "        def forward(self, x): return ctx.baseline_forward(x) + 7\n"
+                "    return _P()\n",
+                encoding="utf-8",
+            )
+            pub_p = publish_bundle(p_src, tdp / "prod_pub", "c-prod")
+            old_env = os.environ.get("OPENCOMPILER_CHAMPION_DIR")
+            os.environ["OPENCOMPILER_CHAMPION_DIR"] = pub_p["directory"]
+            try:
+                self.assertTrue(_load_production_champion_if_configured(runner))
+                self.assertEqual(model.forward(5), 17)
+                # Idempotent second call
+                self.assertFalse(_load_production_champion_if_configured(runner))
+            finally:
+                if old_env is None:
+                    os.environ.pop("OPENCOMPILER_CHAMPION_DIR", None)
+                else:
+                    os.environ["OPENCOMPILER_CHAMPION_DIR"] = old_env
+
 
 if __name__ == "__main__":
     unittest.main()

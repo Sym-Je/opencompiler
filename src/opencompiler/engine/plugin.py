@@ -505,7 +505,7 @@ def _forward_hook(original: Any, runner: Any, *args: Any, **kwargs: Any) -> Any:
             m, b, t, s_ev, e_ev = pending.pop(0)
             timing.record(m, b, t, float(s_ev.elapsed_time(e_ev)) / 1000.0)
 
-    if slot is not None:
+    if slot is not None and timing is not None:
         slot.forward_count += 1
         can_graph = bool(getattr(result, "can_run_graph", False))
         slot.graph_replay_count += int(can_graph)
@@ -516,6 +516,32 @@ def _forward_hook(original: Any, runner: Any, *args: Any, **kwargs: Any) -> Any:
         row["graph"] += int(can_graph)
         row["eager"] += int(not can_graph)
     return result
+
+
+def _load_production_champion_if_configured(runner: Any) -> bool:
+    """Auto-load a compiled champion bundle into standard `sglang.launch_server` before CUDA Graph capture."""
+    champ_env = os.environ.get("OPENCOMPILER_CHAMPION_DIR", "").strip()
+    if not champ_env or getattr(runner, "_opencompiler_champion_loaded", False):
+        return False
+    champ_dir = Path(champ_env).expanduser().resolve()
+    if not (champ_dir / "forward.py").is_file():
+        raise FileNotFoundError(f"OPENCOMPILER_CHAMPION_DIR missing forward.py: {champ_dir}")
+    rank = int(getattr(runner, "tp_rank", 0))
+    slot = getattr(runner, "_opencompiler_slot", None) or CandidateSlot(runner, rank=rank)
+    runner._opencompiler_slot = slot
+    info = slot.prepare(champ_dir)
+    slot.commit(info["candidate_id"], info["manifest_digest"])
+    runner._opencompiler_champion_loaded = True
+    print(
+        f"[opencompiler] Production champion loaded on rank={rank}: {info['candidate_id']} ({champ_dir})",
+        flush=True,
+    )
+    return True
+
+
+def _init_cuda_graphs_hook(original: Any, runner: Any, *args: Any, **kwargs: Any) -> Any:
+    _load_production_champion_if_configured(runner)
+    return original(runner, *args, **kwargs)
 
 
 def _rpc_hook(original: Any, scheduler: Any, request: Any) -> Any:
@@ -533,6 +559,11 @@ def register() -> None:
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     register_sglang_layer_subset_hook(HookRegistry, HookType)
+    HookRegistry.register(
+        "sglang.srt.model_executor.model_runner.ModelRunner.init_cuda_graphs",
+        _init_cuda_graphs_hook,
+        HookType.AROUND,
+    )
     HookRegistry.register(
         "sglang.srt.managers.scheduler.Scheduler.handle_rpc_request",
         _rpc_hook,
