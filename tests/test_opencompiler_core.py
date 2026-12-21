@@ -823,9 +823,9 @@ class TestOpenCompilerCore(unittest.TestCase):
                     os.environ["OPENCOMPILER_CHAMPION_DIR"] = old_env
 
     def test_v33_model_agnostic_cost_model_topk(self) -> None:
-        from opencompiler.cost_model.planner import select_topk_configs
+        from opencompiler.cost_model.planner import attach_tier3_e2e, select_topk_configs
 
-        # Synthetic MoE FP8 model config (DeepSeek-v4.1-like) + synthetic Dense BF16 config
+        # Synthetic MoE FP8 model config (DeepSeek-v4.1-like with window/compression/sparse/indexer) + Dense BF16
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
             moe_dir = tdp / "Synthetic-MoE-FP8"
@@ -841,24 +841,40 @@ class TestOpenCompilerCore(unittest.TestCase):
                             "num_attention_heads": 64,
                             "num_key_value_heads": 1,
                             "head_dim": 512,
+                            "qk_rope_head_dim": 64,
                             "q_lora_rank": 1280,
+                            "o_groups": 8,
+                            "sliding_window": 128,
+                            "compress_ratios": [0, 0] + [2] * 18 + [1] * 20,
+                            "index_topk": 512,
+                            "index_n_heads": 32,
+                            "index_head_dim": 128,
                             "n_routed_experts": 384,
                             "num_experts_per_tok": 6,
                             "n_shared_experts": 1,
                             "moe_intermediate_size": 2304,
                             "kv_source_layer_ids": [2, 8, 14, 20],
+                            "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
                         },
                     }
                 ),
                 encoding="utf-8",
             )
             res = select_topk_configs(moe_dir, max_gpus=8, top_k=3, batch_sizes=(1, 8, 32), prefill_weight=0.3)
+            self.assertEqual(res["schema"], "opencompiler_cost_model_v2_tiered")
+            funnel = res["funnel"]
+            # Layer 0 explores full admissible space (incl. hybrid EPxTP and DP-Attention)
+            self.assertGreaterEqual(funnel["layer0_admissible_count"], 15)
+            # Layer 1 prunes HBM-infeasible 1-GPU configs
+            self.assertIn("tp1", funnel["layer1_pruned_hbm"])
+            # Layer 2 -> Layer 3 narrows funnel monotonically down to Top-k
+            self.assertGreaterEqual(funnel["layer1_survivor_count"], funnel["layer2_tier1_kept_count"])
             self.assertEqual(len(res["topk"]), 3)
-            self.assertTrue(all(x["fits_hbm"] for x in res["topk"]))
-            # Must not fit on 1 GPU (~500+ GB FP8 weights > 214 GB usable HBM)
-            one_gpu = [x for x in res["all_evaluated"] if x["config"]["gpus"] == 1]
-            self.assertTrue(all(not x["fits_hbm"] for x in one_gpu))
-            self.assertGreaterEqual(res["topk"][0]["joint_perf_score"], res["topk"][1]["joint_perf_score"])
+            self.assertTrue(all(x["fits_hbm"] and "tier1_theoretical" in x for x in res["topk"]))
+            # Layer 4 attaches Tier-3 E2E baseline and computes software-immaturity headroom
+            l4 = attach_tier3_e2e(res, {res["topk"][0]["label"]: {"decode_geomean_ms": 12.0, "prefill_ms": 180.0}})
+            self.assertEqual(len(l4["layer4_tier3_e2e_audit"]), 1)
+            self.assertGreater(l4["layer4_tier3_e2e_audit"][0]["decode_software_headroom_x"], 1.0)
 
             dense_dir = tdp / "Synthetic-Dense-9B"
             dense_dir.mkdir()
