@@ -1,0 +1,168 @@
+{
+  "parallel_wall_s": 26.275,
+  "cabi_bench_1": {
+    "ok": true,
+    "compile_build_s": 3.382,
+    "gpu_exec_s": 0.5563,
+    "elapsed_s": 15.5222,
+    "speedup": 2.3333,
+    "accuracy": {
+      "passed": true,
+      "all_finite": true,
+      "min_cosine": 1.0,
+      "max_abs_diff": 0.0,
+      "max_rel_l2": 0.0,
+      "thresholds": {
+        "min_cosine": 0.999,
+        "max_abs_diff": 0.1
+      }
+    }
+  },
+  "cabi_bench_2": {
+    "ok": true,
+    "compile_build_s": 12.6293,
+    "gpu_exec_s": 0.5563,
+    "elapsed_s": 25.955,
+    "speedup": 2.3415,
+    "accuracy": {
+      "passed": true,
+      "all_finite": true,
+      "min_cosine": 1.0,
+      "max_abs_diff": 0.0,
+      "max_rel_l2": 0.0,
+      "thresholds": {
+        "min_cosine": 0.999,
+        "max_abs_diff": 0.1
+      }
+    }
+  },
+  "fast_eval_concurrent_gen14": {
+    "ok": true,
+    "valid": true,
+    "speedup": 1.2678258637755857,
+    "elapsed_s": 9.2686,
+    "paired_aba": {
+      "valid": true,
+      "speedup": 1.2678258637755857,
+      "baseline_median_ms": 1.8072697567939757,
+      "candidate_median_ms": 1.4254873704910278,
+      "drift_pct": 1.7884035597469803,
+      "max_cv_pct": 0.7454352486161289,
+      "arms": {
+        "baseline_before": {
+          "median_ms": 1.7911091184616088,
+          "mean_ms": 1.7905433597564697,
+          "std_ms": 0.013347341345380228,
+          "cv_pct": 0.7454352486161289,
+          "n": 5
+        },
+        "candidate": {
+          "median_ms": 1.4254873704910278,
+          "mean_ms": 1.4255859231948853,
+          "std_ms": 0.001618130547422118,
+          "cv_pct": 0.11350634999226987,
+          "n": 5
+        },
+        "baseline_after": {
+          "median_ms": 1.8234303951263429,
+          "mean_ms": 1.8234462690353395,
+          "std_ms": 0.0008916295492252435,
+          "cv_pct": 0.04889804346672324,
+          "n": 5
+        }
+      }
+    },
+    "hidden_state_check": {
+      "passed": true,
+      "cold_hidden": {
+        "passed": true,
+        "all_finite": true,
+        "cases": 8,
+        "min_cosine": 0.997994,
+        "max_rel_l2": 0.107405,
+        "thresholds": {
+          "min_cosine": 0.992,
+          "max_rel_l2": 0.2909
+        }
+      },
+      "cached_hidden": {
+        "passed": true,
+        "all_finite": true,
+        "cases": 8,
+        "min_cosine": 0.997297,
+        "max_rel_l2": 0.090834,
+        "thresholds": {
+          "min_cosine": 0.992,
+          "max_rel_l2": 0.2909
+        }
+      }
+    },
+    "calibration": {
+      "fast_hidden": {
+        "baseline_noise_cos": 0.998034,
+        "baseline_noise_rel_l2": 0.116346,
+        "thresholds": {
+          "min_cosine": 0.992,
+          "max_rel_l2": 0.2909
+        }
+      }
+    }
+  },
+  "slow_eval_warm_gen14": {
+    "ok": true,
+    "valid": true,
+    "speedup": 1.3154986410130483,
+    "elapsed_s": 23.06,
+    "paired_aba": {
+      "valid": true,
+      "speedup": 1.3154986410130483,
+      "baseline_median_ms": 5.375141754150391,
+      "candidate_median_ms": 4.086010875701905,
+      "drift_pct": 0.03574436754753187,
+      "max_cv_pct": 0.08776710402122093,
+      "arms": {
+        "baseline_before": {
+          "median_ms": 5.376102409362793,
+          "mean_ms": 5.374594377790179,
+          "std_ms": 0.0038453735582253627,
+          "cv_pct": 0.07154723292451382,
+          "n": 7
+        },
+        "candidate": {
+          "median_ms": 4.086010875701905,
+          "mean_ms": 4.086637355259486,
+          "std_ms": 0.0035867232585606655,
+          "cv_pct": 0.08776710402122093,
+          "n": 7
+        },
+        "baseline_after": {
+          "median_ms": 5.374181098937989,
+          "mean_ms": 5.373818863459996,
+          "std_ms": 0.003879098405505199,
+          "cv_pct": 0.07218513507929436,
+          "n": 7
+        }
+      }
+    },
+    "kv_passed": true,
+    "calibration": {
+      "slow_kv": {
+        "baseline_noise_cos": 0.972382,
+        "baseline_noise_js": 0.018892,
+        "baseline_noise_diff": 1.107711,
+        "thresholds": {
+          "min_cosine": 0.931,
+          "max_abs_diff": 2.5,
+          "max_js_div": 0.06,
+          "min_top1_agreement": 0.875
+        }
+      },
+      "slow_decode8": {
+        "baseline_noise_match_rate": 0.5781,
+        "thresholds": {
+          "min_token_match_rate": 0.4162
+        }
+      }
+    }
+  }
+}

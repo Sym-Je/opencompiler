@@ -97,18 +97,52 @@ def _verify_tensor_outputs(ref_out: Any, cand_out: Any, *, min_cosine: float = 0
     }
 
 
-@contextlib.contextmanager
-def _exclusive_gpu_lock(lock_path: Path | None):
-    if lock_path is None:
-        yield
-        return
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+") as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
+class _YieldableGpuLock:
+    """Inter-process exclusive GPU lock that temporarily yields during pure-CPU `nvcc` compilation.
+
+    Guarantees ZERO concurrent CUDA context init or tensor allocation on the GPU (protecting
+    Fast Tier's ~0.1% CV timing) while allowing 4x parallel CPU `nvcc` builds!
+    """
+
+    def __init__(self, lock_path: Path | None) -> None:
+        self.lock_path = lock_path
+        self._fh: Any = None
+        self._held = False
+
+    def acquire(self) -> None:
+        if self.lock_path is None or self._held:
+            return
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        if self._fh is None:
+            self._fh = self.lock_path.open("a+")
+        fcntl.flock(self._fh, fcntl.LOCK_EX)
+        self._held = True
+
+    def release(self) -> None:
+        if not self._held or self._fh is None:
+            return
+        fcntl.flock(self._fh, fcntl.LOCK_UN)
+        self._held = False
+
+    def close(self) -> None:
+        self.release()
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            except Exception:
+                pass
+            self._fh = None
+
+    @contextlib.contextmanager
+    def yielded(self):
+        was_held = self._held
+        if was_held:
+            self.release()
         try:
             yield
         finally:
-            fcntl.flock(lf, fcntl.LOCK_UN)
+            if was_held:
+                self.acquire()
 
 
 def run_isolated_kernel_bench(
@@ -119,44 +153,66 @@ def run_isolated_kernel_bench(
 ) -> dict[str, Any]:
     """Execute one isolated cold-L2 ABBA kernel micro-benchmark on the live GPU.
 
-    When `gpu_lock_path` is provided, CPU `nvcc` compilation inside `build_benchmark(ctx)`
-    runs completely LOCK-FREE in parallel across workers; the exclusive GPU lock is acquired
-    ONLY for the ~1-2s GPU verification & cold-L2 ABBA timing phase!
+    Holds `gpu_lock_path` around ALL GPU/CUDA work (preventing CUDA context-init jitter on
+    concurrent `evaluate_candidate` runs) and automatically YIELDS the GPU lock during pure-CPU
+    `nvcc` compilation inside `compile_cuda` / `compile_cuda_raw`!
     """
     t0 = time.monotonic()
-    import torch
+    gpu_lock = _YieldableGpuLock(gpu_lock_path)
+    gpu_lock.acquire()
+    compile_s_accum = 0.0
+    try:
+        import torch
+        from .jit_cas import resolve_cuda_arch
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    mod_name = f"_opencompiler_kbench_{uuid.uuid4().hex[:12]}"
-    mod = types.ModuleType(mod_name)
-    arena = StaticScratchArena(device=device, capacity_bytes=32 * 1024 * 1024)
-    ctx = SimpleNamespace(
-        device=device,
-        compile_cuda=compile_cuda_cas,
-        compile_cuda_raw=compile_cuda_raw_cas,
-        scratch_arena=arena,
-        work_dir=work_dir,
-    )
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        resolved_arch = resolve_cuda_arch()
 
-    exec(compile(script_source, f"{mod_name}.py", "exec"), mod.__dict__)
-    build_fn = getattr(mod, "build_benchmark", None)
-    if not callable(build_fn):
-        raise TypeError("Kernel benchmark script must define `def build_benchmark(context):`")
+        def _yielding_compile_cuda(*args: Any, **kwargs: Any):
+            nonlocal compile_s_accum
+            kwargs.setdefault("arch", resolved_arch)
+            tc0 = time.monotonic()
+            with gpu_lock.yielded():
+                res = compile_cuda_cas(*args, **kwargs)
+            compile_s_accum += time.monotonic() - tc0
+            return res
 
-    spec = build_fn(ctx)
-    t_build_done = time.monotonic()
-    if not isinstance(spec, dict) or not callable(spec.get("ref_fn")) or not callable(spec.get("cand_fn")):
-        raise TypeError("build_benchmark(context) must return dict with callable `ref_fn` and `cand_fn`")
+        def _yielding_compile_cuda_raw(*args: Any, **kwargs: Any):
+            nonlocal compile_s_accum
+            kwargs.setdefault("arch", resolved_arch)
+            tc0 = time.monotonic()
+            with gpu_lock.yielded():
+                res = compile_cuda_raw_cas(*args, **kwargs)
+            compile_s_accum += time.monotonic() - tc0
+            return res
 
-    ref_fn = spec["ref_fn"]
-    cand_fn = spec["cand_fn"]
-    min_cosine = float(spec.get("min_cosine", 0.999))
-    max_abs_diff = float(spec.get("max_abs_diff", spec.get("atol", 0.1)))
-    iters = max(4, min(200, int(spec.get("iters", 32))))
-    l2_mb = max(0, min(256, int(spec.get("l2_evict_mb", 128))))
+        mod_name = f"_opencompiler_kbench_{uuid.uuid4().hex[:12]}"
+        mod = types.ModuleType(mod_name)
+        arena = StaticScratchArena(device=device, capacity_bytes=32 * 1024 * 1024)
+        ctx = SimpleNamespace(
+            device=device,
+            compile_cuda=_yielding_compile_cuda,
+            compile_cuda_raw=_yielding_compile_cuda_raw,
+            scratch_arena=arena,
+            work_dir=work_dir,
+        )
 
-    # Acquire exclusive GPU lock ONLY for the ~1-2s GPU verification + ABBA timing window!
-    with _exclusive_gpu_lock(gpu_lock_path):
+        exec(compile(script_source, f"{mod_name}.py", "exec"), mod.__dict__)
+        build_fn = getattr(mod, "build_benchmark", None)
+        if not callable(build_fn):
+            raise TypeError("Kernel benchmark script must define `def build_benchmark(context):`")
+
+        spec = build_fn(ctx)
+        if not isinstance(spec, dict) or not callable(spec.get("ref_fn")) or not callable(spec.get("cand_fn")):
+            raise TypeError("build_benchmark(context) must return dict with callable `ref_fn` and `cand_fn`")
+
+        ref_fn = spec["ref_fn"]
+        cand_fn = spec["cand_fn"]
+        min_cosine = float(spec.get("min_cosine", 0.999))
+        max_abs_diff = float(spec.get("max_abs_diff", spec.get("atol", 0.1)))
+        iters = max(4, min(200, int(spec.get("iters", 32))))
+        l2_mb = max(0, min(256, int(spec.get("l2_evict_mb", 128))))
+
         t_gpu0 = time.monotonic()
         with torch.no_grad():
             ref_out = ref_fn()
@@ -203,6 +259,8 @@ def run_isolated_kernel_bench(
                 cand_us.append(_time_one(cand_fn))
                 ref_us.append(_time_one(ref_fn))
         t_gpu_s = time.monotonic() - t_gpu0
+    finally:
+        gpu_lock.close()
 
     ref_med = statistics.median(ref_us)
     cand_med = statistics.median(cand_us)
@@ -215,7 +273,7 @@ def run_isolated_kernel_bench(
         "speedup": round(speedup, 4),
         "iters": len(ref_us),
         "l2_evict_mb": l2_mb,
-        "compile_build_s": round(t_build_done - t0, 4),
+        "compile_build_s": round(compile_s_accum, 4),
         "gpu_exec_s": round(t_gpu_s, 4),
         "elapsed_s": round(time.monotonic() - t0, 4),
     }
