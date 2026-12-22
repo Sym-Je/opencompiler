@@ -10,7 +10,7 @@
     "dp_size": 4,
     "enable_dp_attention": true
   },
-  "fast_layers": 10,
+  "fast_layers": 40,
   "mem_fraction": 0.88,
   "objective": {
     "mode": "joint",
