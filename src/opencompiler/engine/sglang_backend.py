@@ -114,6 +114,8 @@ class SGLangEngineBackend(EngineBackendAdapter):
 
         if extra_engine_kwargs:
             engine_kwargs.update(extra_engine_kwargs)
+            if "cuda_graph_bs_decode" in extra_engine_kwargs and extra_engine_kwargs["cuda_graph_bs_decode"]:
+                self.bs_ladder = [int(x) for x in extra_engine_kwargs["cuda_graph_bs_decode"]]
 
         import sglang as sgl
 

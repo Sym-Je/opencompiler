@@ -55,9 +55,10 @@ def main() -> int:
     model_path = str(cfg["model_path"])
     tiers = list(cfg.get("tiers") or ["fast", "slow"])
 
+    p_args_timeout = float(cfg.get("staged_boot_timeout_s") or 540.0)
     repo_root = Path(__file__).resolve().parents[1]
     run_tier_py = repo_root / "scripts" / "run_tier.py"
-    log_dir = a.runtime_dir / "supervisors" / "gpu8" / "logs"
+    log_dir = a.runtime_dir / "supervisors" / "dual_tier" / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
 
     def _build_cmd(tier: str) -> list[str]:
@@ -107,6 +108,9 @@ def main() -> int:
     base_env = os.environ.copy()
     base_env["PYTHONPATH"] = f"{repo_root / 'src'}:{base_env.get('PYTHONPATH', '')}".rstrip(":")
     base_env["PYTHONUNBUFFERED"] = "1"
+    if isinstance(cfg.get("env"), dict):
+        for ek, ev in cfg["env"].items():
+            base_env[str(ek)] = str(ev)
 
     gpu_slices = (
         {"fast": ",".join(str(i) for i in range(0, g)), "slow": ",".join(str(i) for i in range(g, 2 * g))}
@@ -153,7 +157,7 @@ def main() -> int:
             # Staged boot: wait for first tier to finish shard loading & register ready before starting second tier
             # so peak host-RAM staging buffers never overlap across 2x 4-GPU replicas!
             if idx == 0 and len(tiers) > 1:
-                ok_ready = _wait_tier_ready(tier, t_launch, procs[tier], timeout_s=420.0)
+                ok_ready = _wait_tier_ready(tier, t_launch, procs[tier], timeout_s=p_args_timeout)
                 print(f"[dual-tier] staged boot tier={tier} ready={ok_ready} in {time.time() - t_launch:.1f}s", flush=True)
 
         while not stop:

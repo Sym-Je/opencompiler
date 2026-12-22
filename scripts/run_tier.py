@@ -35,15 +35,22 @@ def main() -> int:
     p.add_argument("--prompts-json", type=Path, default=None)
     p.add_argument("--repetitions", type=int, default=5)
     p.add_argument("--max-new-tokens", type=int, default=32)
-    p.add_argument("--config", type=Path, default=None, help="Optional campaign config.json to load `objective`")
+    p.add_argument("--config", type=Path, default=None, help="Optional campaign config.json to load `objective` & `engine_kwargs`")
     p.add_argument("--objective-json", default=None, help="Optional JSON override for workload `objective`")
+    p.add_argument("--engine-kwargs-json", default=None, help="Optional JSON override for extra SGLang engine kwargs (e.g. engram_config)")
     a = p.parse_args()
 
     objective = None
+    engine_kwargs: dict[str, object] = {}
     if a.config and a.config.is_file():
-        objective = json.loads(a.config.read_text(encoding="utf-8")).get("objective")
+        cfg_data = json.loads(a.config.read_text(encoding="utf-8"))
+        objective = cfg_data.get("objective")
+        if isinstance(cfg_data.get("engine_kwargs"), dict):
+            engine_kwargs.update(cfg_data["engine_kwargs"])
     if a.objective_json:
         objective = json.loads(a.objective_json)
+    if a.engine_kwargs_json:
+        engine_kwargs.update(json.loads(a.engine_kwargs_json))
 
     prompts = (
         json.loads(a.prompts_json.read_text(encoding="utf-8"))
@@ -59,6 +66,7 @@ def main() -> int:
         enable_dp_attention=a.enable_dp_attention,
         fast_num_layers=a.fast_layers,
         mem_fraction_static=a.mem_fraction,
+        extra_engine_kwargs=engine_kwargs or None,
     )
     worker = PersistentTierWorker(
         a.runtime_dir,

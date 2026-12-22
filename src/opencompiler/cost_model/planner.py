@@ -144,17 +144,25 @@ class ModelSpec:
     moe_weights_gb: float
     sharded_extra_gb: float  # TP-sharded auxiliary tables (e.g. vocab/engram)
     replicated_small_gb: float  # norms/routers/small projections
+    offloadable_aux_gb: float = 0.0  # Host-offloadable lookup tables (e.g. Engram)
+    offload_bytes_per_token: float = 0.0  # Per-token host->GPU bytes when aux tables are offloaded
     supports_dp_attention: bool = False
 
 
-def model_spec_from_hf_config(model_path: str | Path) -> ModelSpec:
+def model_spec_from_hf_config(
+    model_path: str | Path,
+    *,
+    offload_aux_cpu: bool = False,
+) -> ModelSpec:
     """Auto-parse any HF `config.json` + disk safetensors size with zero model hardcoding."""
     mpath = Path(model_path).expanduser().resolve()
     cfg = json.loads((mpath / "config.json").read_text(encoding="utf-8"))
     tc = cfg.get("text_config", cfg)
     qcfg = cfg.get("quantization_config") or tc.get("quantization_config") or {}
     qmethod = str(qcfg.get("quant_method") or "").lower()
+    exp_dtype = str(qcfg.get("expert_dtype") or "").lower()
     w_bytes = 1.0 if "fp8" in qmethod else (0.5 if "fp4" in qmethod or "int4" in qmethod else 2.0)
+    exp_w_bytes = 0.53125 if ("fp4" in exp_dtype or "int4" in exp_dtype) else w_bytes
 
     n_layers = int(tc.get("num_hidden_layers") or tc.get("num_layers") or tc.get("n_layer"))
     h = int(tc["hidden_size"])
@@ -207,7 +215,7 @@ def model_spec_from_hf_config(model_path: str | Path) -> ModelSpec:
 
     attn_gb = (n_layers * attn_params_layer * w_bytes) / 1e9
     if n_exp > 0:
-        moe_gb = (n_layers * n_exp * (3.0 * h * moe_inter) * w_bytes) / 1e9
+        moe_gb = (n_layers * n_exp * (3.0 * h * moe_inter) * exp_w_bytes) / 1e9
         shared_gb = (n_layers * n_shared * (3.0 * h * moe_inter) * w_bytes) / 1e9
     else:
         moe_gb = 0.0
@@ -215,18 +223,36 @@ def model_spec_from_hf_config(model_path: str | Path) -> ModelSpec:
 
     vocab = int(tc.get("vocab_size") or 128000)
     embed_gb = (2.0 * vocab * h * 2.0) / 1e9
-    # Large auxiliary embedding tables (e.g. Engram) are sharded across TP ranks (cols_per_rank)
+    # Large auxiliary embedding tables (e.g. Engram) can be TP-sharded on GPU or offloaded to host RAM
     engram_rows = tc.get("engram_num_embeddings") or []
     engram_dim = int(tc.get("engram_head_dim") or 0)
-    engram_gb = (sum(int(r) for r in engram_rows) * engram_dim * 2.0) / 1e9 if engram_rows and engram_dim else 0.0
+    engram_quant = str(qcfg.get("engram_embed_quant") or ("fp8" if "fp8" in qmethod else "bf16")).lower()
+    engram_row_bytes = (
+        (engram_dim // 2 + engram_dim // 32)
+        if "fp4" in engram_quant
+        else ((engram_dim + engram_dim // 32) if "fp8" in engram_quant else (engram_dim * 2))
+    )
+    engram_gb = (sum(int(r) for r in engram_rows) * engram_row_bytes) / 1e9 if engram_rows and engram_dim else 0.0
+    engram_n_layers = len(engram_rows)
+    engram_n_heads = int(tc.get("engram_n_heads") or 0)
+    engram_max_ngram = int(tc.get("engram_max_ngram_size") or 0)
+    offload_b_per_tok = (
+        float(engram_n_layers * max(1, engram_max_ngram - 1) * engram_n_heads * engram_row_bytes)
+        if (offload_aux_cpu and engram_gb > 0 and engram_n_heads > 0)
+        else 0.0
+    )
 
     analytical_gb = attn_gb + moe_gb + shared_gb + embed_gb + engram_gb
     shards = list(mpath.glob("*.safetensors"))
     # Trust actual safetensors size on disk when present (exact for FP8/FP4/Engram mixed precision!)
-    total_gb = (sum(s.stat().st_size for s in shards) / 1e9) if shards else analytical_gb
+    disk_total_gb = (sum(s.stat().st_size for s in shards) / 1e9) if shards else analytical_gb
+    offloaded_gb = min(engram_gb, disk_total_gb * 0.6) if offload_aux_cpu else 0.0
+    total_gb = max(1.0, disk_total_gb - offloaded_gb)
 
-    # Residual disk bytes beyond attn+moe: split into TP-sharded (shared MLP, vocab, engram) vs small replicated (norms/routers)
-    residual_gb = max(0.0, total_gb - attn_gb - moe_gb)
+    # Residual GPU bytes beyond attn+moe: split into TP-sharded (shared MLP, vocab, GPU aux) vs small replicated
+    # Include ~10% HBM alignment/padding overhead for FP4 MoE & streaming dequantized projections
+    pad_overhead_gb = (moe_gb * 0.12) if ("fp4" in exp_dtype) else 0.0
+    residual_gb = max(0.0, total_gb - attn_gb - moe_gb) + pad_overhead_gb
     replicated_small_gb = min(residual_gb, max(0.2, n_layers * h * 24.0 * 2.0 / 1e9))
     sharded_extra_gb = max(0.0, residual_gb - replicated_small_gb)
 
@@ -265,6 +291,8 @@ def model_spec_from_hf_config(model_path: str | Path) -> ModelSpec:
         moe_weights_gb=round(moe_gb, 2),
         sharded_extra_gb=round(sharded_extra_gb, 2),
         replicated_small_gb=round(replicated_small_gb, 2),
+        offloadable_aux_gb=round(offloaded_gb, 2),
+        offload_bytes_per_token=round(offload_b_per_tok, 1),
         supports_dp_attention=supports_dp_attn,
     )
 
@@ -746,7 +774,14 @@ def _prefill_pass_ms(
     elif cfg.tp_size > 1:
         comm_us += collective_time_us(hw, "allreduce", cfg.tp_size, msg_bytes)
 
-    return t_attn_ms + t_moe_ms + (comm_us * model.num_layers) / 1000.0
+    # PCIe Gen5 host-offloaded auxiliary table lookup cost (when offload_aux_cpu=True)
+    t_offload_ms = 0.0
+    if model.offload_bytes_per_token > 0:
+        pcie_gbps = 45.0  # conservative effective PCIe Gen5 x16 gather/DMA BW per GPU
+        host_bytes = local_tokens * model.offload_bytes_per_token / max(1, cfg.tp_size)
+        t_offload_ms = (host_bytes / (pcie_gbps * 1e9)) * 1000.0 + 0.15
+
+    return t_attn_ms + t_moe_ms + (comm_us * model.num_layers) / 1000.0 + t_offload_ms
 
 
 def evaluate_config_at_tier(
@@ -825,11 +860,15 @@ def evaluate_config_at_tier(
         chip_s_prefill = float("inf")
         tpm = 0.0
 
-    # 5. Joint serving objective score: Prefill^w * Decode_GeoMean(B1, B8, B32)^(1-w)
+    # 5. Joint & PD-disaggregated phase scores
     dec_geo_ms = math.exp(sum(math.log(max(1e-6, v)) for v in decode_ms_by_bs.values()) / len(decode_ms_by_bs))
     w = max(0.0, min(1.0, prefill_weight))
     joint_lat_idx = ((max(1e-3, prefill_cohort_ms) / 1000.0) ** w) * ((max(1e-3, dec_geo_ms) / 10.0) ** (1.0 - w))
     joint_perf_score = round(1.0 / max(1e-9, joint_lat_idx), 4)
+    prefill_perf_score = round(1000.0 / max(1e-3, prefill_cohort_ms), 4)
+    prefill_efficiency = round(prefill_perf_score / max(1, cfg.gpus), 4)
+    decode_perf_score = round(10.0 / max(1e-3, dec_geo_ms), 4)
+    decode_efficiency = round((1.0 / chip_s_decode) if (math.isfinite(chip_s_decode) and chip_s_decode > 0) else 0.0, 4)
 
     return {
         "config": asdict(cfg),
@@ -841,6 +880,7 @@ def evaluate_config_at_tier(
         "meets_decode_sla": meets_decode_sla,
         "meets_sla": meets_sla,
         "weight_per_gpu_gb": round(weight_per_gpu_gb, 2),
+        "host_offload_gb": round(model.offloadable_aux_gb, 2),
         "usable_per_gpu_gb": round(usable_gb, 2),
         "kv_free_gb": round(kv_free_gb, 2),
         "kv_per_req_gb": round(kv_per_req_effective_gb, 4),
@@ -857,6 +897,10 @@ def evaluate_config_at_tier(
         "tpm": round(tpm, 1),
         "joint_perf_score": joint_perf_score,
         "per_gpu_efficiency": round(joint_perf_score / max(1, cfg.gpus), 4),
+        "prefill_perf_score": prefill_perf_score,
+        "prefill_efficiency": prefill_efficiency,
+        "decode_perf_score": decode_perf_score,
+        "decode_efficiency": decode_efficiency,
     }
 
 
@@ -902,6 +946,7 @@ def select_topk_configs(
     tier1_keep_count: int | None = None,
     chip_tiebreak_eps: float = 0.02,
     empirical_pi: list[float] | None = None,
+    offload_aux_cpu: bool = False,
 ) -> dict[str, Any]:
     """Run the 4-layer paper Cost Model funnel:
     Layer 0 (Admissible Space, respecting 2x-replica dual-tier cap `max_replica_gpus = total_gpus // 2` when `two_tier=True`) ->
@@ -910,7 +955,7 @@ def select_topk_configs(
     """
     hw_t1 = tier1_hw or b300_theoretical_spec()
     hw_t2 = tier2_hw or hw or b300_measured_spec()
-    model = model_spec_from_hf_config(model_path)
+    model = model_spec_from_hf_config(model_path, offload_aux_cpu=offload_aux_cpu)
 
     # TKCC §5.2: Dual-tier persistent engine uses 2x the replica size (1 Fast + 1 Slow replica).
     # Automatically cap replica size at total_gpus // 2 when two_tier=True (falling back to total_gpus if nothing fits HBM).
@@ -1010,6 +1055,18 @@ def select_topk_configs(
     t2_ranked = _rank_with_chip_tiebreak(t2_scored, rank_by, epsilon=chip_tiebreak_eps)
     topk = t2_ranked[:top_k]
 
+    # PD-disaggregated independent Top-k tracks (Prefill min chip-s vs Decode min chip-s)
+    pf_eligible = [r for r in t2_scored if r["fits_hbm"] and r["meets_ttft_sla"]] or t2_scored
+    dec_eligible = [r for r in t2_scored if r["fits_hbm"] and r["meets_decode_sla"]] or t2_scored
+    pf_ranked = _rank_with_chip_tiebreak(pf_eligible, "prefill_efficiency", epsilon=chip_tiebreak_eps)
+    dec_ranked = _rank_with_chip_tiebreak(dec_eligible, "decode_efficiency", epsilon=chip_tiebreak_eps)
+    pd_ratio = None
+    if pf_ranked and dec_ranked:
+        p_cs = pf_ranked[0].get("chip_s_prefill")
+        d_cs = dec_ranked[0].get("chip_s_decode")
+        if p_cs and d_cs and d_cs > 0:
+            pd_ratio = round(float(p_cs) / float(d_cs), 3)
+
     return {
         "schema": "opencompiler_cost_model_v2_tiered",
         "model": asdict(model),
@@ -1020,12 +1077,44 @@ def select_topk_configs(
             "total_gpus": total_gpus,
             "max_replica_gpus": effective_max_gpus,
             "tier_mode": tier_mode,
+            "offload_aux_cpu": offload_aux_cpu,
             "batch_sizes": list(batch_sizes),
             "isl": context_len,
             "osl": osl,
             "prefill_weight": prefill_weight,
             "ttft_sla_s": ttft_sla_s,
             "decode_tps_sla": decode_tps_sla,
+        },
+        "pd_disaggregated": {
+            "prefill_topk": [
+                {
+                    "label": r["label"],
+                    "gpus": r["config"]["gpus"],
+                    "cli_flags": r["cli_flags"],
+                    "pred_prefill_b1_ms": r["pred_prefill_b1_ms"],
+                    "pred_prefill_ms": r["pred_prefill_ms"],
+                    "chip_s_prefill": r["chip_s_prefill"],
+                    "prefill_efficiency": r["prefill_efficiency"],
+                    "weight_per_gpu_gb": r["weight_per_gpu_gb"],
+                    "kv_free_gb": r["kv_free_gb"],
+                }
+                for r in pf_ranked[:top_k]
+            ],
+            "decode_topk": [
+                {
+                    "label": r["label"],
+                    "gpus": r["config"]["gpus"],
+                    "cli_flags": r["cli_flags"],
+                    "pred_decode_geomean_ms": r["pred_decode_geomean_ms"],
+                    "pred_b1_tps": r["pred_b1_tps"],
+                    "chip_s_decode": r["chip_s_decode"],
+                    "decode_efficiency": r["decode_efficiency"],
+                    "weight_per_gpu_gb": r["weight_per_gpu_gb"],
+                    "kv_free_gb": r["kv_free_gb"],
+                }
+                for r in dec_ranked[:top_k]
+            ],
+            "recommended_pd_chip_ratio": pd_ratio,
         },
         "funnel": {
             "layer0_admissible_count": len(l0_cfgs),
@@ -1113,7 +1202,12 @@ def main() -> int:
     p.add_argument("--ttft-sla-s", type=float, default=1.5)
     p.add_argument("--decode-tps-sla", type=float, default=40.0)
     p.add_argument("--tier2-hw-json", type=Path, default=None, help="Measured Tier-2 hardware spec JSON")
-    p.add_argument("--rank-by", choices=("per_gpu_efficiency", "tpm", "joint_perf_score"), default="per_gpu_efficiency")
+    p.add_argument(
+        "--rank-by",
+        choices=("per_gpu_efficiency", "tpm", "joint_perf_score", "prefill_efficiency", "prefill_perf_score", "decode_efficiency", "decode_perf_score"),
+        default="per_gpu_efficiency",
+    )
+    p.add_argument("--offload-aux-cpu", "--offload-engram-cpu", dest="offload_aux_cpu", action="store_true", help="Offload large auxiliary lookup tables (e.g. Engram) to host RAM")
     p.add_argument("--out", type=Path, default=None)
     a = p.parse_args()
     bs = tuple(int(x.strip()) for x in a.batch_sizes.split(",") if x.strip())
@@ -1132,11 +1226,12 @@ def main() -> int:
         decode_tps_sla=a.decode_tps_sla,
         tier2_hw=hw_t2,
         rank_by=a.rank_by,
+        offload_aux_cpu=a.offload_aux_cpu,
     )
     if a.out:
         a.out.parent.mkdir(parents=True, exist_ok=True)
         a.out.write_text(json.dumps(res, indent=2), encoding="utf-8")
-    print(json.dumps({"model": res["model"]["name"], "weights_gb": res["model"]["total_weights_gb"], "objective": res["objective"], "funnel": res["funnel"]}, indent=2))
+    print(json.dumps({"model": res["model"]["name"], "weights_gb": res["model"]["total_weights_gb"], "offload_gb": res["model"]["offloadable_aux_gb"], "objective": res["objective"], "funnel": res["funnel"], "pd_disaggregated": res["pd_disaggregated"]}, indent=2))
     return 0
 
 

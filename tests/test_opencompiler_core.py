@@ -898,6 +898,110 @@ class TestOpenCompilerCore(unittest.TestCase):
             self.assertEqual(len(res_d["topk"]), 2)
             self.assertTrue(any(x["config"]["gpus"] == 1 and x["fits_hbm"] for x in res_d["all_evaluated"]))
 
+    def test_v34_pd_prefill_mode_and_aux_offload_cost_model(self) -> None:
+        from opencompiler.cost_model.planner import select_topk_configs
+        from opencompiler.engine.worker_server import (
+            PersistentTierWorker,
+            compute_objective_score,
+            normalize_objective,
+        )
+
+        # 1. Pure PD prefill objective skips decode floor & runs paired A-B-A cold prefill timing
+        obj_pd_pf = normalize_objective({"mode": "prefill", "skip_decode_timing": True})
+        self.assertTrue(obj_pd_pf["skip_decode_timing"])
+        self.assertEqual(obj_pd_pf["decode_min_speedup"], 0.0)
+        sc = compute_objective_score(obj_pd_pf, decode_speedup=0.5, prefill_speedup=1.35, tier="slow")
+        self.assertTrue(sc["passed"])
+        self.assertAlmostEqual(sc["score"], 1.35, places=4)
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            mb = MockEngineBackend(tier="slow")
+            decode_probe_calls = 0
+
+            def _fail_if_decode_probe(*args, **kwargs):
+                nonlocal decode_probe_calls
+                decode_probe_calls += 1
+                return []
+
+            mb.collect_multistep_decode_probe = _fail_if_decode_probe
+            orig_sample = mb.run_workload_sample
+
+            def _pf_fast_sample(prompts, *, max_new_tokens=32, collect_logits=False):
+                out = orig_sample(prompts, max_new_tokens=max_new_tokens, collect_logits=collect_logits)
+                if not collect_logits:
+                    ext_s = 0.16 if mb.active_candidate != "baseline" else 0.20
+                    out["gpu_buckets"] = {"extend/8/256": {"n": 1, "total_s": ext_s, "mean_ms": ext_s * 1000.0}}
+                return out
+
+            mb.run_workload_sample = _pf_fast_sample  # type: ignore[method-assign]
+            worker = PersistentTierWorker(
+                tdp / "rt",
+                "slow",
+                mb,
+                ["prompt-a", "prompt-b"],
+                repetitions=3,
+                objective={"mode": "prefill", "skip_decode_timing": True},
+            )
+            bundle = tdp / "cand_pf"
+            bundle.mkdir()
+            (bundle / "forward.py").write_text(
+                "def build(ctx):\n"
+                "    class _C:\n"
+                "        def forward(self, *a, **kw):\n"
+                "            return ctx.baseline_forward(*a, **kw)\n"
+                "    return _C()\n",
+                encoding="utf-8",
+            )
+            ok, res = worker.execute_job({"action": "evaluate_candidate", "candidate_id": "c-pf1", "bundle_dir": str(bundle)})
+            self.assertTrue(ok, res)
+            self.assertEqual(decode_probe_calls, 0)
+            self.assertTrue(res["prefill"]["paired_aba"])
+            self.assertAlmostEqual(res["speedup"], 1.25, places=2)
+
+            # 2. Cost model with aux table CPU offload unlocks 2-GPU replicas + outputs PD dual-track Top-k
+            moe_dir = tdp / "Synthetic-Offload-MoE"
+            moe_dir.mkdir()
+            (moe_dir / "config.json").write_text(
+                json.dumps(
+                    {
+                        "model_type": "deepseek_v41",
+                        "quantization_config": {"quant_method": "fp8", "expert_dtype": "fp4"},
+                        "text_config": {
+                            "num_hidden_layers": 40,
+                            "hidden_size": 5120,
+                            "num_attention_heads": 64,
+                            "num_key_value_heads": 1,
+                            "head_dim": 512,
+                            "qk_rope_head_dim": 64,
+                            "kv_lora_rank": 512,
+                            "n_routed_experts": 384,
+                            "num_experts_per_tok": 6,
+                            "n_shared_experts": 1,
+                            "moe_intermediate_size": 2304,
+                            "engram_num_embeddings": [384000000, 384000000],
+                            "engram_head_dim": 256,
+                            "engram_n_heads": 8,
+                            "engram_max_ngram_size": 4,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            plan = select_topk_configs(
+                moe_dir,
+                total_gpus=4,
+                two_tier=True,
+                top_k=3,
+                rank_by="prefill_efficiency",
+                offload_aux_cpu=True,
+            )
+            self.assertEqual(plan["objective"]["max_replica_gpus"], 2)
+            self.assertGreater(plan["model"]["offloadable_aux_gb"], 150.0)
+            self.assertTrue(len(plan["pd_disaggregated"]["prefill_topk"]) >= 2)
+            self.assertTrue(len(plan["pd_disaggregated"]["decode_topk"]) >= 2)
+            self.assertTrue(all(x["gpus"] == 2 for x in plan["pd_disaggregated"]["prefill_topk"]))
+
 
 if __name__ == "__main__":
     unittest.main()

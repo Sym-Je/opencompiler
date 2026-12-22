@@ -57,13 +57,16 @@ def normalize_objective(raw: dict[str, Any] | None = None) -> dict[str, Any]:
     batch_sizes = tuple(sorted({int(b) for b in raw_bs if int(b) > 0})) if raw_bs else ()
     w = float(cfg.get("prefill_weight", 0.3))
     w = max(0.0, min(1.0, w))
+    skip_decode = bool(cfg.get("skip_decode_timing", False))
+    default_dec_floor = 0.0 if (mode == "prefill" and skip_decode) else (0.95 if mode == "prefill" else 0.90)
     return {
         "mode": mode,
         "batch_sizes": list(batch_sizes),
         "context_len": max(128, int(cfg.get("context_len", 4096))),
         "prefill_weight": round(w, 4),
         "prefill_min_speedup": float(cfg.get("prefill_min_speedup", 0.95 if mode == "decode" else 0.90)),
-        "decode_min_speedup": float(cfg.get("decode_min_speedup", 0.95 if mode == "prefill" else 0.90)),
+        "decode_min_speedup": float(cfg.get("decode_min_speedup", default_dec_floor)),
+        "skip_decode_timing": skip_decode,
     }
 
 
@@ -91,7 +94,8 @@ def compute_objective_score(
         score = eff_decode
         passed = pf_ok
     elif mode == "prefill":
-        dec_ok = True if tier != "slow" else (eff_decode >= objective["decode_min_speedup"])
+        dec_floor = float(objective.get("decode_min_speedup", 0.0))
+        dec_ok = True if (tier != "slow" or dec_floor <= 0.0 or objective.get("skip_decode_timing")) else (eff_decode >= dec_floor)
         score = eff_prefill if eff_prefill is not None else eff_decode
         passed = dec_ok and (eff_prefill is not None)
     else:  # joint: Prefill^w * Decode^(1-w)
@@ -271,9 +275,10 @@ class PersistentTierWorker:
             out[int(bs)] = round(statistics.median(ms_vals), 4)
         return out
 
-    def _measure_cold_prefill_ms(self, reps: int = 3) -> float | None:
-        """Measure pure cold-cache Prefill (`extend/`) GPU ms (used for `prefill` and `joint` objectives)."""
+    def _measure_prefill_arm(self, reps: int = 3) -> tuple[list[float], dict[str, Any]]:
+        """Measure pure cold-cache Prefill (`extend/`) GPU ms across `reps` passes for paired A-B-A timing."""
         vals: list[float] = []
+        last_meta: dict[str, Any] = {}
         self._set_token_lock("off")
         # One untimed cold prefill warmup populates any lazy model-owned prefill graphs (e.g. DecoderReplayTail)
         # cleared during direct_swap so candidate vs baseline prefill timings are 100% apples-to-apples!
@@ -285,14 +290,30 @@ class PersistentTierWorker:
             self.backend.reset_timing()
             res = self.backend.run_workload_sample(self.prompts, max_new_tokens=1, collect_logits=False)
             ext_ms = self._extract_extend_ms(res)
+            if ext_ms <= 0.0:
+                ext_ms = float(res.get("median_step_ms") or 0.0)
             if ext_ms > 0.0:
                 vals.append(ext_ms)
+            last_meta = {
+                k: res.get(k)
+                for k in ("timing_source", "gpu_buckets", "replay_buckets", "token_lock", "forward_modes")
+            }
+        return vals, last_meta
+
+    def _measure_cold_prefill_ms(self, reps: int = 3) -> float | None:
+        """Measure pure cold-cache Prefill (`extend/`) GPU ms (used for `prefill` and `joint` objectives)."""
+        vals, _ = self._measure_prefill_arm(reps=reps)
         return round(statistics.median(vals), 3) if vals else None
 
     def _calibrate_baseline_gates(self) -> None:
         """Measure untouched baseline self-consistency (A vs B) to auto-calibrate gates and cache probes."""
+        pure_prefill = bool(self.objective["mode"] == "prefill" and self.objective.get("skip_decode_timing"))
         ref_cold, ref_cached, ref_h_cold, ref_h_cached = self._collect_cold_and_cached_logits()
-        ref_decode8 = self.backend.collect_multistep_decode_probe(self.prompts, steps=8) if self.tier == "slow" else []
+        ref_decode8 = (
+            self.backend.collect_multistep_decode_probe(self.prompts, steps=8)
+            if (self.tier == "slow" and not pure_prefill)
+            else []
+        )
         self._cached_ref_probes = {
             "cold": ref_cold,
             "cached": ref_cached,
@@ -357,15 +378,16 @@ class PersistentTierWorker:
                             "baseline_noise_step1_top1": base_s1_top1,
                             "thresholds": dict(self._calibrated_decode_thresholds),
                         }
-                try:
-                    mbs_sizes = tuple(self.objective["batch_sizes"]) or (1, 8, 16, 32)
-                    self._baseline_multi_bs_ms = self._measure_multi_bs_raw(
-                        mbs_sizes, context_len=self.objective["context_len"]
-                    )
-                    if self._baseline_multi_bs_ms:
-                        self._calibration_report["slow_multi_bs_baseline_ms"] = dict(self._baseline_multi_bs_ms)
-                except Exception:
-                    self._baseline_multi_bs_ms = {}
+                if not pure_prefill:
+                    try:
+                        mbs_sizes = tuple(self.objective["batch_sizes"]) or (1, 8, 16, 32)
+                        self._baseline_multi_bs_ms = self._measure_multi_bs_raw(
+                            mbs_sizes, context_len=self.objective["context_len"]
+                        )
+                        if self._baseline_multi_bs_ms:
+                            self._calibration_report["slow_multi_bs_baseline_ms"] = dict(self._baseline_multi_bs_ms)
+                    except Exception:
+                        self._baseline_multi_bs_ms = {}
         except Exception:
             pass
 
@@ -457,7 +479,8 @@ class PersistentTierWorker:
         bundle_dir = payload.get("bundle_dir")
         if bundle_dir:
             self.backend.direct_swap(Path(bundle_dir), payload.get("manifest_digest"))
-        phase = str(payload.get("phase", "decode")).lower()
+        default_phase = "prefill" if self.objective["mode"] == "prefill" else "decode"
+        phase = str(payload.get("phase") or default_phase).lower()
         batch_size = payload.get("batch_size")
         batch_size_int = int(batch_size) if batch_size is not None else None
         try:
@@ -526,7 +549,12 @@ class PersistentTierWorker:
         self._ensure_engine_warmed_up()
         bundle_dir = Path(payload["bundle_dir"])
         manifest_digest = payload.get("manifest_digest")
-        b0, _, b0_meta = self._measure_arm(collect_logits=False)
+        pure_prefill = bool(self.objective["mode"] == "prefill" and self.objective.get("skip_decode_timing"))
+        pf_reps = 3 if self.tier == "fast" else max(3, min(5, self.repetitions))
+        if pure_prefill:
+            b0, b0_meta = self._measure_prefill_arm(reps=pf_reps)
+        else:
+            b0, _, b0_meta = self._measure_arm(collect_logits=False)
         b0_med = statistics.median(b0)
         if self._anchor_baseline_ms is None:
             self._anchor_baseline_ms = b0_med
@@ -545,12 +573,20 @@ class PersistentTierWorker:
             ref_decode8 = self._cached_ref_probes["decode8"]
         else:
             ref_cold, ref_cached, ref_h_cold, ref_h_cached = self._collect_cold_and_cached_logits()
-            ref_decode8 = self.backend.collect_multistep_decode_probe(self.prompts, steps=8) if self.tier == "slow" else []
+            ref_decode8 = (
+                self.backend.collect_multistep_decode_probe(self.prompts, steps=8)
+                if (self.tier == "slow" and not pure_prefill)
+                else []
+            )
 
         base_cold_pf_ms = (
-            self._measure_cold_prefill_ms(reps=2 if self.tier == "fast" else 3)
-            if self.objective["mode"] in ("prefill", "joint")
-            else None
+            round(b0_med, 3)
+            if pure_prefill
+            else (
+                self._measure_cold_prefill_ms(reps=2 if self.tier == "fast" else 3)
+                if self.objective["mode"] in ("prefill", "joint")
+                else None
+            )
         )
         swap_info = self.backend.direct_swap(bundle_dir, manifest_digest)
         cand_ms: list[float] | None = None
@@ -560,12 +596,16 @@ class PersistentTierWorker:
         kv_gate: dict[str, Any] = {"passed": True}
         try:
             cand_cold, cand_cached, cand_h_cold, cand_h_cached = self._collect_cold_and_cached_logits()
-            cand_decode8 = self.backend.collect_multistep_decode_probe(self.prompts, steps=8) if self.tier == "slow" else []
+            cand_decode8 = (
+                self.backend.collect_multistep_decode_probe(self.prompts, steps=8)
+                if (self.tier == "slow" and not pure_prefill)
+                else []
+            )
             if ref_cold and cand_cold and ref_cached and cand_cached:
                 kv_gate = verify_kv_preservation(
                     ref_cold, cand_cold, ref_cached, cand_cached, **self._verifier_thresholds(ref_cold)
                 )
-            if self.tier == "slow" and ref_decode8 and cand_decode8:
+            if self.tier == "slow" and not pure_prefill and ref_decode8 and cand_decode8:
                 decode_gate = verify_multistep_decode(ref_decode8, cand_decode8, **self._calibrated_decode_thresholds)
                 kv_gate["multistep_decode_check"] = decode_gate
                 kv_gate["passed"] = bool(kv_gate["passed"] and decode_gate["passed"])
@@ -581,23 +621,27 @@ class PersistentTierWorker:
                 kv_gate["passed"] = bool(kv_gate["passed"] and kv_gate["hidden_state_check"]["passed"])
 
             if kv_gate["passed"]:
-                cand_ms, _, cand_meta = self._measure_arm(collect_logits=False)
-                if self.objective["mode"] in ("prefill", "joint"):
-                    cand_cold_pf_ms = self._measure_cold_prefill_ms(reps=2 if self.tier == "fast" else 3)
-                need_multi_bs_for_score = (
-                    self.tier == "slow"
-                    and len(self.objective["batch_sizes"]) >= 2
-                    and self.objective["mode"] in ("decode", "joint")
-                    and bool(self._baseline_multi_bs_ms)
-                )
-                champ_trigger_multi_bs = (
-                    self.tier == "slow"
-                    and bool(self._baseline_multi_bs_ms)
-                    and bool(cand_ms)
-                    and (b0_med / max(1e-9, statistics.median(cand_ms))) >= (self._best_slow_speedup - 0.005)
-                )
-                if need_multi_bs_for_score or champ_trigger_multi_bs:
-                    cand_multi_bs = self._run_champion_multi_bs()
+                if pure_prefill:
+                    cand_ms, cand_meta = self._measure_prefill_arm(reps=pf_reps)
+                    cand_cold_pf_ms = round(statistics.median(cand_ms), 3) if cand_ms else None
+                else:
+                    cand_ms, _, cand_meta = self._measure_arm(collect_logits=False)
+                    if self.objective["mode"] in ("prefill", "joint"):
+                        cand_cold_pf_ms = self._measure_cold_prefill_ms(reps=2 if self.tier == "fast" else 3)
+                    need_multi_bs_for_score = (
+                        self.tier == "slow"
+                        and len(self.objective["batch_sizes"]) >= 2
+                        and self.objective["mode"] in ("decode", "joint")
+                        and bool(self._baseline_multi_bs_ms)
+                    )
+                    champ_trigger_multi_bs = (
+                        self.tier == "slow"
+                        and bool(self._baseline_multi_bs_ms)
+                        and bool(cand_ms)
+                        and (b0_med / max(1e-9, statistics.median(cand_ms))) >= (self._best_slow_speedup - 0.005)
+                    )
+                    if need_multi_bs_for_score or champ_trigger_multi_bs:
+                        cand_multi_bs = self._run_champion_multi_bs()
         finally:
             restore_info = self.backend.restore_baseline()
 
@@ -615,7 +659,7 @@ class PersistentTierWorker:
             "cupti_contaminated": self._cupti_contaminated,
             "diagnostics": {"baseline": b0_meta, "candidate": cand_meta},
         }
-        if not kv_gate["passed"] or cand_ms is None:
+        if not kv_gate["passed"] or not cand_ms:
             return False, {
                 **base_receipt,
                 "paired_aba": None,
@@ -625,29 +669,47 @@ class PersistentTierWorker:
                 "elapsed_s": round(time.monotonic() - t0, 4),
             }
 
-        b1, _, _ = self._measure_arm(collect_logits=False)
+        if pure_prefill:
+            b1, _ = self._measure_prefill_arm(reps=pf_reps)
+        else:
+            b1, _, _ = self._measure_arm(collect_logits=False)
         aba = compute_paired_aba_ratio(b0, cand_ms, b1)
         if not aba["valid"] and aba["max_cv_pct"] <= 2.0 and 3.0 < aba["drift_pct"] <= 5.0:
-            b1_retry, _, _ = self._measure_arm(collect_logits=False)
+            if pure_prefill:
+                b1_retry, _ = self._measure_prefill_arm(reps=pf_reps)
+            else:
+                b1_retry, _, _ = self._measure_arm(collect_logits=False)
             aba_retry = compute_paired_aba_ratio(b0, cand_ms, b1_retry)
             if aba_retry["valid"] or aba_retry["drift_pct"] < aba["drift_pct"]:
                 aba = aba_retry
 
-        base_ext_ms = base_cold_pf_ms if base_cold_pf_ms is not None else self._extract_extend_ms(b0_meta)
-        cand_ext_ms = cand_cold_pf_ms if cand_cold_pf_ms is not None else self._extract_extend_ms(cand_meta)
-        pf_sp: float | None = None
-        if base_ext_ms >= 5.0 and cand_ext_ms > 0.0:
-            pf_sp = base_ext_ms / cand_ext_ms
-            prefill_guard: dict[str, Any] = {
-                "baseline_ms": round(base_ext_ms, 3),
-                "candidate_ms": round(cand_ext_ms, 3),
+        if pure_prefill:
+            pf_sp = float(aba["speedup"])
+            prefill_guard = {
+                "baseline_ms": round(float(aba["baseline_median_ms"]), 3),
+                "candidate_ms": round(float(aba["candidate_median_ms"]), 3),
                 "speedup": round(pf_sp, 4),
-                "cold_cache": base_cold_pf_ms is not None,
-                "passed": (pf_sp >= self.objective["prefill_min_speedup"]) if self.tier == "slow" else True,
-                "min_speedup": self.objective["prefill_min_speedup"] if self.tier == "slow" else None,
+                "cold_cache": True,
+                "paired_aba": True,
+                "passed": True,
+                "min_speedup": None,
             }
         else:
-            prefill_guard = {"passed": True, "skipped": True}
+            base_ext_ms = base_cold_pf_ms if base_cold_pf_ms is not None else self._extract_extend_ms(b0_meta)
+            cand_ext_ms = cand_cold_pf_ms if cand_cold_pf_ms is not None else self._extract_extend_ms(cand_meta)
+            pf_sp = None
+            if base_ext_ms >= 5.0 and cand_ext_ms > 0.0:
+                pf_sp = base_ext_ms / cand_ext_ms
+                prefill_guard = {
+                    "baseline_ms": round(base_ext_ms, 3),
+                    "candidate_ms": round(cand_ext_ms, 3),
+                    "speedup": round(pf_sp, 4),
+                    "cold_cache": base_cold_pf_ms is not None,
+                    "passed": (pf_sp >= self.objective["prefill_min_speedup"]) if self.tier == "slow" else True,
+                    "min_speedup": self.objective["prefill_min_speedup"] if self.tier == "slow" else None,
+                }
+            else:
+                prefill_guard = {"passed": True, "skipped": True}
 
         obj_res = compute_objective_score(
             self.objective,
