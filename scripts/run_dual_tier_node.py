@@ -9,11 +9,13 @@ Implements TKCC §5.2's 2x-replica dual-tier persistent engine inside one reside
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -38,6 +40,34 @@ def _kill_proc(p: subprocess.Popen | None) -> None:
             pass
 
 
+def _start_checkpoint_page_cache_dropper(model_path: str, stop_evt: threading.Event, interval_s: float = 8.0) -> threading.Thread:
+    """Periodically call posix_fadvise(DONTNEED) on model *.safetensors during dual-tier boot.
+
+    When co-locating two CPU-offloaded replicas (e.g. Fast + Slow Engram host tables) inside a
+    fixed cgroup memory limit, Linux page cache from reading 475+ GiB of safetensors otherwise
+    fills the remaining cgroup headroom and forces continuous direct reclaim / livelock on Slow.
+    Evicting clean read-only checkpoint pages every few seconds keeps memory.current well below
+    memory.max so Slow boots as fast as Fast (~7 min) without touching anonymous memory.
+    """
+    files = sorted(glob.glob(os.path.join(model_path, "*.safetensors")))
+
+    def _loop() -> None:
+        while not stop_evt.wait(interval_s):
+            for f in files:
+                if stop_evt.is_set():
+                    break
+                try:
+                    fd = os.open(f, os.O_RDONLY)
+                    try:
+                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                    finally:
+                        os.close(fd)
+                except OSError:
+                    pass
+
+    t = threading.Thread(target=_loop, name="ckpt-pagecache-dropper", daemon=True)
+    t.start()
+    return t
 def _cleanup_stale_workers() -> None:
     """Reap any orphaned run_tier / sglang processes from a prior generation inside this container."""
     for pat in ("scripts/run_tier.py", "sglang::scheduler", "sglang::detokenizer", "sglang::data_parallel_controller"):
@@ -145,6 +175,7 @@ def main() -> int:
             time.sleep(2.0)
         return False
 
+    dropper_stop = threading.Event()
     try:
         _cleanup_stale_workers()
         # Clear stale endpoint files from any prior model/run
@@ -155,6 +186,7 @@ def main() -> int:
             except Exception:
                 pass
 
+        _start_checkpoint_page_cache_dropper(model_path, dropper_stop, interval_s=8.0)
         for idx, tier in enumerate(tiers):
             if stop:
                 break
@@ -167,10 +199,14 @@ def main() -> int:
             print(f"[dual-tier] starting tier={tier} GPUs={gpu_slices[tier]} cmd={' '.join(cmd)}", flush=True)
             procs[tier] = subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
             # Staged boot: wait for first tier to finish shard loading & register ready before starting second tier
-            # so peak host-RAM staging buffers never overlap across 2x 4-GPU replicas!
+            # so peak host-RAM staging buffers never overlap across 2x replicas!
             if idx == 0 and len(tiers) > 1:
                 ok_ready = _wait_tier_ready(tier, t_launch, procs[tier], timeout_s=p_args_timeout)
                 print(f"[dual-tier] staged boot tier={tier} ready={ok_ready} in {time.time() - t_launch:.1f}s", flush=True)
+            elif idx == len(tiers) - 1 and len(tiers) > 1:
+                ok_ready = _wait_tier_ready(tier, t_launch, procs[tier], timeout_s=max(p_args_timeout, 900.0))
+                print(f"[dual-tier] staged boot tier={tier} ready={ok_ready} in {time.time() - t_launch:.1f}s", flush=True)
+        dropper_stop.set()
 
         while not stop:
             for tier, p in list(procs.items()):
@@ -187,6 +223,7 @@ def main() -> int:
                     procs[tier] = subprocess.Popen(_build_cmd(tier), env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
             time.sleep(2.0)
     finally:
+        dropper_stop.set()
         for p in procs.values():
             _kill_proc(p)
         for f in files:

@@ -595,7 +595,7 @@ class PersistentTierWorker:
         bundle_dir = Path(payload["bundle_dir"])
         manifest_digest = payload.get("manifest_digest")
         pure_prefill = bool(self.objective["mode"] == "prefill" and self.objective.get("skip_decode_timing"))
-        pf_reps = 3 if self.tier == "fast" else max(3, min(5, self.repetitions))
+        pf_reps = max(3, min(5, self.repetitions))
         if pure_prefill:
             b0, b0_meta = self._measure_prefill_arm(reps=pf_reps)
         else:
