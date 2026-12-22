@@ -23,6 +23,43 @@ def normalize_capture_bs(bs_list: list[int] | tuple[int, ...] | None, max_bs: in
     return filtered
 
 
+def _clear_model_graph_caches(model: Any) -> int:
+    """Generically clear any model-owned lazy CUDA graph caches (e.g. RowBucketGraphRunner)
+    bound to SGLang's global graph memory pool before tearing down the pool."""
+    if model is None:
+        return 0
+    cleared = 0
+    seen: set[int] = set()
+    objs: list[Any] = [model]
+    if callable(getattr(model, "modules", None)):
+        try:
+            objs.extend(model.modules())
+        except Exception:
+            pass
+    for obj in objs:
+        oid = id(obj)
+        if oid in seen:
+            continue
+        seen.add(oid)
+        for attr in list(getattr(obj, "__dict__", {}).values()):
+            if attr is None:
+                continue
+            # Match either a RowBucketGraphRunner directly or a wrapper holding `.runner`
+            runner_obj = getattr(attr, "runner", attr)
+            graphs_dict = getattr(runner_obj, "_graphs", None)
+            static_dict = getattr(runner_obj, "_static", None)
+            if isinstance(graphs_dict, dict) and isinstance(static_dict, dict):
+                n_prev = len(graphs_dict)
+                graphs_dict.clear()
+                static_dict.clear()
+                for extra_name in ("_static_ids_global", "_bridge_buffers"):
+                    ex = getattr(attr, extra_name, None)
+                    if isinstance(ex, dict):
+                        ex.clear()
+                cleared += max(1, n_prev)
+    return cleared
+
+
 def recapture_decode_graphs(runner: Any, *, bs_ladder: list[int] | None = None) -> dict[str, Any]:
     """Drop and recapture SGLang decode CUDA graphs cleanly without restarting workers or freeing weights/KV."""
     t0 = time.monotonic()
@@ -30,6 +67,8 @@ def recapture_decode_graphs(runner: Any, *, bs_ladder: list[int] | None = None) 
 
     if torch.cuda.is_available():
         torch.cuda.synchronize()
+
+    cleared_model_graphs = _clear_model_graph_caches(getattr(runner, "model", None))
 
     eager_runner = getattr(runner, "eager_runner", None)
     dropped = False
@@ -83,6 +122,7 @@ def recapture_decode_graphs(runner: Any, *, bs_ladder: list[int] | None = None) 
     t_cap = time.monotonic()
     return {
         "dropped": dropped,
+        "cleared_model_graphs": cleared_model_graphs,
         "captured": captured,
         "drop_s": round(t_drop - t0, 4),
         "capture_s": round(t_cap - t_drop, 4),
