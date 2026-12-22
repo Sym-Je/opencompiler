@@ -565,12 +565,46 @@ def _rpc_hook(original: Any, scheduler: Any, request: Any) -> Any:
     return RpcReqOutput(success=bool(result.get("ok")), message=json.dumps(result))
 
 
+class _NullRpcSocket:
+    """No-op ZMQ socket stand-in for `tp_rank != 0` DP leaders so SGLang's
+    `sock_recv(self.recv_from_rpc, zmq.NOBLOCK)` exits cleanly via `zmq.Again`
+    and `sock_send(self.recv_from_rpc, output)` never emits duplicate replies."""
+
+    def recv_pyobj(self, flags: int = 0) -> Any:
+        import zmq
+
+        raise zmq.Again()
+
+    def recv(self, flags: int = 0) -> bytes:
+        import zmq
+
+        raise zmq.Again()
+
+    def recv_multipart(self, flags: int = 0) -> list[bytes]:
+        import zmq
+
+        raise zmq.Again()
+
+    def send_pyobj(self, obj: Any, flags: int = 0) -> None:
+        return None
+
+    def send(self, data: Any, flags: int = 0) -> None:
+        return None
+
+    def send_multipart(self, msg_parts: Any, flags: int = 0) -> None:
+        return None
+
+    def close(self, linger: int | None = None) -> None:
+        return None
+
+
 def _ipc_channels_create_hook(original: Any, cls: Any, *args: Any, **kwargs: Any) -> Any:
     """Under DP-Attention (`attn_dp_size > 1`), every DP leader has `attn_tp_rank == 0`
     and would connect a second ZMQ DEALER to `rpc_ipc_name`, causing ZMQ round-robin to
     route half of RPCs to `tp_rank != 0` where `broadcast_pyobj(src=0)` drops them while
-    sending duplicate replies! Keeping `recv_from_rpc` exclusively on `tp_rank == 0`
-    guarantees 1-to-1 RPC framing and atomic broadcast to all DP/TP ranks."""
+    sending duplicate replies! Keeping the real `recv_from_rpc` exclusively on `tp_rank == 0`
+    and using `_NullRpcSocket` on `tp_rank != 0` guarantees 1-to-1 RPC framing and atomic
+    broadcast to all DP/TP ranks without breaking unguarded `sock_recv` calls."""
     channels = original(cls, *args, **kwargs)
     if getattr(channels, "recv_from_rpc", None) is None:
         return channels
@@ -583,7 +617,7 @@ def _ipc_channels_create_hook(original: Any, cls: Any, *args: Any, **kwargs: Any
                 channels.recv_from_rpc.close(linger=0)
             except Exception:
                 pass
-            channels = dataclasses.replace(channels, recv_from_rpc=None)
+            channels = dataclasses.replace(channels, recv_from_rpc=_NullRpcSocket())
     except Exception:
         pass
     return channels
