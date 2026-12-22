@@ -12,6 +12,7 @@ import argparse
 import glob
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -68,6 +69,18 @@ def _start_checkpoint_page_cache_dropper(model_path: str, stop_evt: threading.Ev
     t = threading.Thread(target=_loop, name="ckpt-pagecache-dropper", daemon=True)
     t.start()
     return t
+def _detect_numa_nodes() -> list[int]:
+    """Return available NUMA node IDs (e.g. [0, 1]) when `numactl` is present."""
+    if not shutil.which("numactl"):
+        return []
+    nodes: list[int] = []
+    for p in sorted(glob.glob("/sys/devices/system/node/node[0-9]*")):
+        name = os.path.basename(p)
+        if name.startswith("node") and name[4:].isdigit():
+            nodes.append(int(name[4:]))
+    return nodes
+
+
 def _cleanup_stale_workers() -> None:
     """Reap any orphaned run_tier / sglang processes from a prior generation inside this container."""
     for pat in ("scripts/run_tier.py", "sglang::scheduler", "sglang::detokenizer", "sglang::data_parallel_controller"):
@@ -102,8 +115,17 @@ def main() -> int:
     log_dir = a.runtime_dir / "supervisors" / "dual_tier" / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    def _build_cmd(tier: str) -> list[str]:
-        cmd = [
+    numa_nodes = _detect_numa_nodes()
+
+    def _build_cmd(tier: str, tier_idx: int = 0) -> list[str]:
+        cmd: list[str] = []
+        # On dual-socket nodes running co-located Fast + Slow tiers, pin each tier to its own
+        # CPU socket and preferred NUMA memory node so host-RAM allocations (e.g. CPU-offloaded
+        # tables with MADV_HUGEPAGE) and CPU scheduling never contend across tiers.
+        if len(tiers) > 1 and len(numa_nodes) >= len(tiers):
+            node_id = numa_nodes[tier_idx % len(numa_nodes)]
+            cmd.extend(["numactl", f"--cpunodebind={node_id}", f"--preferred={node_id}"])
+        cmd.extend([
             sys.executable,
             str(run_tier_py),
             "--tier",
@@ -130,7 +152,7 @@ def main() -> int:
             str(a.max_new_tokens),
             "--config",
             str(a.config),
-        ]
+        ])
         if dpa:
             cmd.append("--enable-dp-attention")
         return cmd
@@ -194,7 +216,7 @@ def main() -> int:
             env["CUDA_VISIBLE_DEVICES"] = gpu_slices[tier]
             lf = (log_dir / f"tier_{tier}_{cfg.get('campaign_name', 'run')}.log").open("ab")
             files.append(lf)
-            cmd = _build_cmd(tier)
+            cmd = _build_cmd(tier, idx)
             t_launch = time.time()
             print(f"[dual-tier] starting tier={tier} GPUs={gpu_slices[tier]} cmd={' '.join(cmd)}", flush=True)
             procs[tier] = subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
@@ -220,7 +242,7 @@ def main() -> int:
                     env["CUDA_VISIBLE_DEVICES"] = gpu_slices[tier]
                     lf = (log_dir / f"tier_{tier}_{cfg.get('campaign_name', 'run')}.log").open("ab")
                     files.append(lf)
-                    procs[tier] = subprocess.Popen(_build_cmd(tier), env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+                    procs[tier] = subprocess.Popen(_build_cmd(tier, tiers.index(tier)), env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
             time.sleep(2.0)
     finally:
         dropper_stop.set()
