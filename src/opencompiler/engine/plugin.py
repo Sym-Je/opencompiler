@@ -565,11 +565,40 @@ def _rpc_hook(original: Any, scheduler: Any, request: Any) -> Any:
     return RpcReqOutput(success=bool(result.get("ok")), message=json.dumps(result))
 
 
+def _ipc_channels_create_hook(original: Any, cls: Any, *args: Any, **kwargs: Any) -> Any:
+    """Under DP-Attention (`attn_dp_size > 1`), every DP leader has `attn_tp_rank == 0`
+    and would connect a second ZMQ DEALER to `rpc_ipc_name`, causing ZMQ round-robin to
+    route half of RPCs to `tp_rank != 0` where `broadcast_pyobj(src=0)` drops them while
+    sending duplicate replies! Keeping `recv_from_rpc` exclusively on `tp_rank == 0`
+    guarantees 1-to-1 RPC framing and atomic broadcast to all DP/TP ranks."""
+    channels = original(cls, *args, **kwargs)
+    if getattr(channels, "recv_from_rpc", None) is None:
+        return channels
+    try:
+        import dataclasses
+        from sglang.srt.runtime_context import get_parallel
+
+        if int(getattr(get_parallel(), "tp_rank", 0) or 0) != 0:
+            try:
+                channels.recv_from_rpc.close(linger=0)
+            except Exception:
+                pass
+            channels = dataclasses.replace(channels, recv_from_rpc=None)
+    except Exception:
+        pass
+    return channels
+
+
 def register() -> None:
     """Entry point invoked automatically by SGLang when SGLANG_PLUGINS includes opencompiler."""
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     register_sglang_layer_subset_hook(HookRegistry, HookType)
+    HookRegistry.register(
+        "sglang.srt.managers.scheduler_components.ipc_channels.SchedulerIpcChannels.create",
+        _ipc_channels_create_hook,
+        HookType.AROUND,
+    )
     HookRegistry.register(
         "sglang.srt.model_executor.model_runner.ModelRunner.init_cuda_graphs",
         _init_cuda_graphs_hook,

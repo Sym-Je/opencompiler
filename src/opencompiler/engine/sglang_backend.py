@@ -134,7 +134,12 @@ class SGLangEngineBackend(EngineBackendAdapter):
         if not isinstance(recv_req, RpcReqOutput):
             raise RuntimeError(f"Unexpected RPC response type: {type(recv_req)}")
         if isinstance(recv_req.message, str) and recv_req.message.strip().startswith("{"):
-            return json.loads(recv_req.message)
+            res = json.loads(recv_req.message)
+            exp_act = payload.get("action")
+            got_act = res.get("action")
+            if exp_act and got_act and got_act != exp_act:
+                raise RuntimeError(f"RPC framing desync: expected action={exp_act!r}, got {got_act!r}")
+            return res
         return {"ok": bool(recv_req.success), "message": recv_req.message}
 
     def info(self) -> dict[str, Any]:
