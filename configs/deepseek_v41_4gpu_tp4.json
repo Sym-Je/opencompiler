@@ -1,6 +1,6 @@
 {
-  "target": "DeepSeek-v4.1-TP4-Joint",
-  "model_path": "/gpfs/shared_data/models/nex-agi/Nex-IC",
+  "target": "DeepSeek-V4.1-Flash-1214-TP4-Joint",
+  "model_path": "/gpfs/shared_data/DeepSeek-V4.1-Flash-1214",
   "hardware": "4xB300-Fast + 4xB300-Slow (TP=4, EP=1, DP=1, 8xB300 dual-tier)",
   "tiers": ["fast", "slow"],
   "parallelism": {

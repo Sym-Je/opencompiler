@@ -1,0 +1,2099 @@
+{
+  "schema": "opencompiler_cost_model_v2_tiered",
+  "model": {
+    "name": "DeepSeek-V4.1-Flash-1214",
+    "model_type": "deepseek_v41",
+    "attn_family": "mla",
+    "num_layers": 40,
+    "hidden_size": 5120,
+    "num_attention_heads": 64,
+    "num_kv_heads": 1,
+    "head_dim": 512,
+    "qk_rope_head_dim": 64,
+    "kv_lora_rank": 512,
+    "o_groups": 8,
+    "intermediate_size": 20480,
+    "n_routed_experts": 384,
+    "top_k": 6,
+    "n_shared_experts": 1,
+    "moe_intermediate_size": 2304,
+    "weight_bytes_per_param": 1.0,
+    "kv_bytes_per_elem": 2.0,
+    "sliding_window": 128,
+    "compress_ratios": [
+      0,
+      0,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1
+    ],
+    "sparse_topk": 512,
+    "index_n_heads": 32,
+    "index_head_dim": 128,
+    "index_cand_tokens": 16384,
+    "n_kv_owned_layers": 4,
+    "n_index_owned_layers": 8,
+    "total_weights_gb": 510.3,
+    "attn_weights_gb": 4.68,
+    "moe_weights_gb": 543.58,
+    "sharded_extra_gb": 0.0,
+    "replicated_small_gb": 0.0,
+    "supports_dp_attention": true
+  },
+  "hardware_tier1": {
+    "name": "NVIDIA-B300-SXM6-AC",
+    "tier": "theoretical",
+    "hbm_gb": 267.69,
+    "hbm_bw_gbps": 8000.0,
+    "bf16_tflops": 2250.0,
+    "fp8_tflops": 4500.0,
+    "nvlink_bw_gbps": 900.0,
+    "scale_up_domain": 8,
+    "topology": "switch",
+    "hop_lat_us": 0.7,
+    "allreduce_lat_us": 0.0,
+    "alltoall_lat_us": 0.0,
+    "allgather_lat_us": 0.0,
+    "launch_overhead_us_per_layer": 0.0,
+    "collective_curves": {}
+  },
+  "hardware_tier2": {
+    "name": "NVIDIA-B300-SXM6-AC",
+    "tier": "measured_micro",
+    "hbm_gb": 267.69,
+    "hbm_bw_gbps": 6244.4,
+    "bf16_tflops": 1773.1,
+    "fp8_tflops": 3483.0,
+    "nvlink_bw_gbps": 540.8,
+    "scale_up_domain": 4,
+    "topology": "switch",
+    "hop_lat_us": 1.0,
+    "allreduce_lat_us": 39.91,
+    "alltoall_lat_us": 44.179,
+    "allgather_lat_us": 39.008,
+    "launch_overhead_us_per_layer": 16.0,
+    "collective_curves": {
+      "allreduce": [
+        [
+          4096.0,
+          39.91
+        ],
+        [
+          16384.0,
+          29.443
+        ],
+        [
+          65536.0,
+          29.598
+        ],
+        [
+          262144.0,
+          32.955
+        ],
+        [
+          1048576.0,
+          31.07
+        ],
+        [
+          4194304.0,
+          37.446
+        ],
+        [
+          16777216.0,
+          98.637
+        ],
+        [
+          67108864.0,
+          186.141
+        ]
+      ],
+      "alltoall": [
+        [
+          4096.0,
+          44.179
+        ],
+        [
+          16384.0,
+          31.371
+        ],
+        [
+          65536.0,
+          28.2
+        ],
+        [
+          262144.0,
+          28.667
+        ],
+        [
+          1048576.0,
+          33.026
+        ],
+        [
+          4194304.0,
+          32.254
+        ],
+        [
+          16777216.0,
+          49.221
+        ],
+        [
+          67108864.0,
+          128.776
+        ]
+      ],
+      "allgather": [
+        [
+          4096.0,
+          39.008
+        ],
+        [
+          16384.0,
+          35.667
+        ],
+        [
+          65536.0,
+          35.019
+        ],
+        [
+          262144.0,
+          33.558
+        ],
+        [
+          1048576.0,
+          36.355
+        ],
+        [
+          4194304.0,
+          34.086
+        ],
+        [
+          16777216.0,
+          59.192
+        ],
+        [
+          67108864.0,
+          109.347
+        ]
+      ]
+    }
+  },
+  "objective": {
+    "rank_by": "per_gpu_efficiency",
+    "total_gpus": 8,
+    "max_replica_gpus": 4,
+    "tier_mode": "two_tier_2x_replica",
+    "batch_sizes": [
+      1,
+      8,
+      32
+    ],
+    "isl": 4096,
+    "osl": 512,
+    "prefill_weight": 0.3,
+    "ttft_sla_s": 1.5,
+    "decode_tps_sla": 40.0
+  },
+  "funnel": {
+    "layer0_admissible_count": 14,
+    "layer0_labels": [
+      "tp1",
+      "tp2",
+      "tp2_ep2",
+      "tp2_dp2",
+      "tp2_ep2_dp2",
+      "tp4",
+      "tp4_ep2",
+      "tp4_ep4",
+      "tp4_dp2",
+      "tp4_ep2_dp2",
+      "tp4_ep4_dp2",
+      "tp4_dp4",
+      "tp4_ep2_dp4",
+      "tp4_ep4_dp4"
+    ],
+    "layer1_pruned_hbm": [
+      "tp1",
+      "tp2",
+      "tp2_ep2",
+      "tp2_dp2",
+      "tp2_ep2_dp2"
+    ],
+    "layer1_pruned_sla": [],
+    "layer1_survivor_count": 9,
+    "layer2_tier1_kept_count": 6,
+    "layer2_tier1_ranking": [
+      {
+        "label": "tp4",
+        "gpus": 4,
+        "joint_perf_score": 5.963,
+        "tpm": 2185823.8,
+        "pred_b1_tps": 2098.2
+      },
+      {
+        "label": "tp4_dp2",
+        "gpus": 4,
+        "joint_perf_score": 5.5951,
+        "tpm": 2575311.5,
+        "pred_b1_tps": 1536.2
+      },
+      {
+        "label": "tp4_dp4",
+        "gpus": 4,
+        "joint_perf_score": 5.1648,
+        "tpm": 2844432.1,
+        "pred_b1_tps": 1093.0
+      },
+      {
+        "label": "tp4_ep2",
+        "gpus": 4,
+        "joint_perf_score": 4.6413,
+        "tpm": 2086567.1,
+        "pred_b1_tps": 1472.9
+      },
+      {
+        "label": "tp4_ep2_dp2",
+        "gpus": 4,
+        "joint_perf_score": 4.5431,
+        "tpm": 2521822.8,
+        "pred_b1_tps": 1212.0
+      },
+      {
+        "label": "tp4_ep2_dp4",
+        "gpus": 4,
+        "joint_perf_score": 4.2769,
+        "tpm": 2764750.0,
+        "pred_b1_tps": 918.4
+      }
+    ],
+    "layer3_tier2_ranking": [
+      {
+        "label": "tp4",
+        "gpus": 4,
+        "joint_perf_score": 2.4328,
+        "tpm": 843493.7,
+        "pred_b1_tps": 264.0,
+        "tier1_to_tier2_retention": 0.408
+      },
+      {
+        "label": "tp4_dp4",
+        "gpus": 4,
+        "joint_perf_score": 2.3489,
+        "tpm": 1024107.9,
+        "pred_b1_tps": 221.5,
+        "tier1_to_tier2_retention": 0.4548
+      },
+      {
+        "label": "tp4_dp2",
+        "gpus": 4,
+        "joint_perf_score": 2.2998,
+        "tpm": 906667.6,
+        "pred_b1_tps": 221.2,
+        "tier1_to_tier2_retention": 0.411
+      },
+      {
+        "label": "tp4_ep2_dp4",
+        "gpus": 4,
+        "joint_perf_score": 2.0798,
+        "tpm": 805074.2,
+        "pred_b1_tps": 215.5,
+        "tier1_to_tier2_retention": 0.4863
+      },
+      {
+        "label": "tp4_ep2_dp2",
+        "gpus": 4,
+        "joint_perf_score": 1.9509,
+        "tpm": 663098.9,
+        "pred_b1_tps": 194.7,
+        "tier1_to_tier2_retention": 0.4294
+      },
+      {
+        "label": "tp4_ep2",
+        "gpus": 4,
+        "joint_perf_score": 1.849,
+        "tpm": 562565.9,
+        "pred_b1_tps": 185.8,
+        "tier1_to_tier2_retention": 0.3983
+      }
+    ],
+    "selected_topk_labels": [
+      "tp4",
+      "tp4_dp4",
+      "tp4_dp2"
+    ]
+  },
+  "total_admissible": 14,
+  "total_fitting_hbm": 9,
+  "topk": [
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 4,
+        "dp_size": 1,
+        "ep_size": 1,
+        "moe_tp_size": 4,
+        "enable_dp_attention": false
+      },
+      "label": "tp4",
+      "cli_flags": [
+        "--tp-size",
+        "4"
+      ],
+      "tier": "measured_micro",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 137.06,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 61.09,
+      "kv_per_req_gb": 0.0228,
+      "c_memory": 2676,
+      "c_speed": 226,
+      "c_effective": 226,
+      "pred_prefill_b1_ms": 25.35,
+      "pred_prefill_ms": 158.94,
+      "pred_decode_ms": {
+        "B1": 3.788,
+        "B8": 5.681,
+        "B32": 10.949
+      },
+      "pred_decode_geomean_ms": 6.176,
+      "pred_b1_tps": 264.0,
+      "chip_s_prefill": 0.1014,
+      "chip_s_decode": 0.2264,
+      "tpm": 843493.7,
+      "joint_perf_score": 2.4328,
+      "per_gpu_efficiency": 0.6082,
+      "tier1_theoretical": {
+        "joint_perf_score": 5.963,
+        "tpm": 2185823.8,
+        "pred_prefill_ms": 135.69,
+        "pred_decode_geomean_ms": 1.836,
+        "pred_b1_tps": 2098.2
+      },
+      "tier1_to_tier2_retention": 0.408
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 1,
+        "dp_size": 4,
+        "ep_size": 1,
+        "moe_tp_size": 4,
+        "enable_dp_attention": true
+      },
+      "label": "tp4_dp4",
+      "cli_flags": [
+        "--tp-size",
+        "4",
+        "--enable-dp-attention",
+        "--dp-size",
+        "4"
+      ],
+      "tier": "measured_micro",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 140.58,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 57.58,
+      "kv_per_req_gb": 0.0057,
+      "c_memory": 10089,
+      "c_speed": 277,
+      "c_effective": 277,
+      "pred_prefill_b1_ms": 21.31,
+      "pred_prefill_ms": 137.87,
+      "pred_decode_ms": {
+        "B1": 4.515,
+        "B8": 6.405,
+        "B32": 11.371
+      },
+      "pred_decode_geomean_ms": 6.902,
+      "pred_b1_tps": 221.5,
+      "chip_s_prefill": 0.0852,
+      "chip_s_decode": 0.1847,
+      "tpm": 1024107.9,
+      "joint_perf_score": 2.3489,
+      "per_gpu_efficiency": 0.5872,
+      "tier1_theoretical": {
+        "joint_perf_score": 5.1648,
+        "tpm": 2844432.1,
+        "pred_prefill_ms": 112.39,
+        "pred_decode_geomean_ms": 2.444,
+        "pred_b1_tps": 1093.0
+      },
+      "tier1_to_tier2_retention": 0.4548
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 2,
+        "dp_size": 2,
+        "ep_size": 1,
+        "moe_tp_size": 4,
+        "enable_dp_attention": true
+      },
+      "label": "tp4_dp2",
+      "cli_flags": [
+        "--tp-size",
+        "4",
+        "--enable-dp-attention",
+        "--dp-size",
+        "2"
+      ],
+      "tier": "measured_micro",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 138.24,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 59.92,
+      "kv_per_req_gb": 0.0114,
+      "c_memory": 5249,
+      "c_speed": 245,
+      "c_effective": 245,
+      "pred_prefill_b1_ms": 24.0,
+      "pred_prefill_ms": 148.05,
+      "pred_decode_ms": {
+        "B1": 4.521,
+        "B8": 6.354,
+        "B32": 11.435
+      },
+      "pred_decode_geomean_ms": 6.9,
+      "pred_b1_tps": 221.2,
+      "chip_s_prefill": 0.096,
+      "chip_s_decode": 0.2089,
+      "tpm": 906667.6,
+      "joint_perf_score": 2.2998,
+      "per_gpu_efficiency": 0.5749,
+      "tier1_theoretical": {
+        "joint_perf_score": 5.5951,
+        "tpm": 2575311.5,
+        "pred_prefill_ms": 124.54,
+        "pred_decode_geomean_ms": 2.087,
+        "pred_b1_tps": 1536.2
+      },
+      "tier1_to_tier2_retention": 0.411
+    }
+  ],
+  "tier1_all_evaluated": [
+    {
+      "config": {
+        "gpus": 1,
+        "tp_size": 1,
+        "attn_tp_size": 1,
+        "dp_size": 1,
+        "ep_size": 1,
+        "moe_tp_size": 1,
+        "enable_dp_attention": false
+      },
+      "label": "tp1",
+      "cli_flags": [
+        "--tp-size",
+        "1"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": false,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": false,
+      "weight_per_gpu_gb": 548.26,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 0.0,
+      "kv_per_req_gb": 0.0228,
+      "c_memory": 0,
+      "c_speed": 1,
+      "c_effective": 0,
+      "pred_prefill_b1_ms": 41.72,
+      "pred_prefill_ms": 333.77,
+      "pred_decode_ms": {
+        "B1": 1.654,
+        "B8": 8.042,
+        "B32": 23.328
+      },
+      "pred_decode_geomean_ms": 6.77,
+      "pred_b1_tps": 604.6,
+      "chip_s_prefill": null,
+      "chip_s_decode": null,
+      "tpm": 0.0,
+      "joint_perf_score": 1.8262,
+      "per_gpu_efficiency": 1.8262
+    },
+    {
+      "config": {
+        "gpus": 2,
+        "tp_size": 2,
+        "attn_tp_size": 2,
+        "dp_size": 1,
+        "ep_size": 1,
+        "moe_tp_size": 2,
+        "enable_dp_attention": false
+      },
+      "label": "tp2",
+      "cli_flags": [
+        "--tp-size",
+        "2"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": false,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": false,
+      "weight_per_gpu_gb": 274.13,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 0.0,
+      "kv_per_req_gb": 0.0228,
+      "c_memory": 0,
+      "c_speed": 1,
+      "c_effective": 0,
+      "pred_prefill_b1_ms": 26.51,
+      "pred_prefill_ms": 211.68,
+      "pred_decode_ms": {
+        "B1": 0.888,
+        "B8": 4.117,
+        "B32": 11.881
+      },
+      "pred_decode_geomean_ms": 3.515,
+      "pred_b1_tps": 1126.1,
+      "chip_s_prefill": null,
+      "chip_s_decode": null,
+      "tpm": 0.0,
+      "joint_perf_score": 3.3123,
+      "per_gpu_efficiency": 1.6562
+    },
+    {
+      "config": {
+        "gpus": 2,
+        "tp_size": 2,
+        "attn_tp_size": 2,
+        "dp_size": 1,
+        "ep_size": 2,
+        "moe_tp_size": 1,
+        "enable_dp_attention": false
+      },
+      "label": "tp2_ep2",
+      "cli_flags": [
+        "--tp-size",
+        "2",
+        "--ep-size",
+        "2"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": false,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": false,
+      "weight_per_gpu_gb": 274.13,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 0.0,
+      "kv_per_req_gb": 0.0228,
+      "c_memory": 0,
+      "c_speed": 1,
+      "c_effective": 0,
+      "pred_prefill_b1_ms": 29.33,
+      "pred_prefill_ms": 234.08,
+      "pred_decode_ms": {
+        "B1": 1.209,
+        "B8": 5.872,
+        "B32": 15.949
+      },
+      "pred_decode_geomean_ms": 4.838,
+      "pred_b1_tps": 827.2,
+      "chip_s_prefill": null,
+      "chip_s_decode": null,
+      "tpm": 0.0,
+      "joint_perf_score": 2.57,
+      "per_gpu_efficiency": 1.285
+    },
+    {
+      "config": {
+        "gpus": 2,
+        "tp_size": 2,
+        "attn_tp_size": 1,
+        "dp_size": 2,
+        "ep_size": 1,
+        "moe_tp_size": 2,
+        "enable_dp_attention": true
+      },
+      "label": "tp2_dp2",
+      "cli_flags": [
+        "--tp-size",
+        "2",
+        "--enable-dp-attention",
+        "--dp-size",
+        "2"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": false,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": false,
+      "weight_per_gpu_gb": 276.47,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 0.0,
+      "kv_per_req_gb": 0.0114,
+      "c_memory": 0,
+      "c_speed": 1,
+      "c_effective": 0,
+      "pred_prefill_b1_ms": 24.18,
+      "pred_prefill_ms": 193.04,
+      "pred_decode_ms": {
+        "B1": 1.18,
+        "B8": 4.376,
+        "B32": 12.038
+      },
+      "pred_decode_geomean_ms": 3.961,
+      "pred_b1_tps": 847.4,
+      "chip_s_prefill": null,
+      "chip_s_decode": null,
+      "tpm": 0.0,
+      "joint_perf_score": 3.132,
+      "per_gpu_efficiency": 1.566
+    },
+    {
+      "config": {
+        "gpus": 2,
+        "tp_size": 2,
+        "attn_tp_size": 1,
+        "dp_size": 2,
+        "ep_size": 2,
+        "moe_tp_size": 1,
+        "enable_dp_attention": true
+      },
+      "label": "tp2_ep2_dp2",
+      "cli_flags": [
+        "--tp-size",
+        "2",
+        "--ep-size",
+        "2",
+        "--enable-dp-attention",
+        "--dp-size",
+        "2"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": false,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": false,
+      "weight_per_gpu_gb": 276.47,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 0.0,
+      "kv_per_req_gb": 0.0114,
+      "c_memory": 0,
+      "c_speed": 1,
+      "c_effective": 0,
+      "pred_prefill_b1_ms": 26.51,
+      "pred_prefill_ms": 211.68,
+      "pred_decode_ms": {
+        "B1": 1.473,
+        "B8": 6.102,
+        "B32": 16.074
+      },
+      "pred_decode_geomean_ms": 5.247,
+      "pred_b1_tps": 679.0,
+      "chip_s_prefill": null,
+      "chip_s_decode": null,
+      "tpm": 0.0,
+      "joint_perf_score": 2.5023,
+      "per_gpu_efficiency": 1.2511
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 4,
+        "dp_size": 1,
+        "ep_size": 1,
+        "moe_tp_size": 4,
+        "enable_dp_attention": false
+      },
+      "label": "tp4",
+      "cli_flags": [
+        "--tp-size",
+        "4"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 137.06,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 61.09,
+      "kv_per_req_gb": 0.0228,
+      "c_memory": 2676,
+      "c_speed": 876,
+      "c_effective": 876,
+      "pred_prefill_b1_ms": 17.01,
+      "pred_prefill_ms": 135.69,
+      "pred_decode_ms": {
+        "B1": 0.477,
+        "B8": 2.123,
+        "B32": 6.115
+      },
+      "pred_decode_geomean_ms": 1.836,
+      "pred_b1_tps": 2098.2,
+      "chip_s_prefill": 0.068,
+      "chip_s_decode": 0.0584,
+      "tpm": 2185823.8,
+      "joint_perf_score": 5.963,
+      "per_gpu_efficiency": 1.4908
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 4,
+        "dp_size": 1,
+        "ep_size": 2,
+        "moe_tp_size": 2,
+        "enable_dp_attention": false
+      },
+      "label": "tp4_ep2",
+      "cli_flags": [
+        "--tp-size",
+        "4",
+        "--ep-size",
+        "2"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 137.06,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 61.09,
+      "kv_per_req_gb": 0.0228,
+      "c_memory": 2676,
+      "c_speed": 846,
+      "c_effective": 846,
+      "pred_prefill_b1_ms": 18.0,
+      "pred_prefill_ms": 143.21,
+      "pred_decode_ms": {
+        "B1": 0.679,
+        "B8": 3.042,
+        "B32": 8.187
+      },
+      "pred_decode_geomean_ms": 2.567,
+      "pred_b1_tps": 1472.9,
+      "chip_s_prefill": 0.072,
+      "chip_s_decode": 0.0605,
+      "tpm": 2086567.1,
+      "joint_perf_score": 4.6413,
+      "per_gpu_efficiency": 1.1603
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 4,
+        "dp_size": 1,
+        "ep_size": 4,
+        "moe_tp_size": 1,
+        "enable_dp_attention": false
+      },
+      "label": "tp4_ep4",
+      "cli_flags": [
+        "--tp-size",
+        "4",
+        "--ep-size",
+        "4"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 137.06,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 61.09,
+      "kv_per_req_gb": 0.0228,
+      "c_memory": 2676,
+      "c_speed": 849,
+      "c_effective": 849,
+      "pred_prefill_b1_ms": 17.97,
+      "pred_prefill_ms": 143.18,
+      "pred_decode_ms": {
+        "B1": 0.879,
+        "B8": 4.198,
+        "B32": 10.474
+      },
+      "pred_decode_geomean_ms": 3.381,
+      "pred_b1_tps": 1137.3,
+      "chip_s_prefill": 0.0719,
+      "chip_s_decode": 0.0603,
+      "tpm": 2091719.5,
+      "joint_perf_score": 3.8274,
+      "per_gpu_efficiency": 0.9568
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 2,
+        "dp_size": 2,
+        "ep_size": 1,
+        "moe_tp_size": 4,
+        "enable_dp_attention": true
+      },
+      "label": "tp4_dp2",
+      "cli_flags": [
+        "--tp-size",
+        "4",
+        "--enable-dp-attention",
+        "--dp-size",
+        "2"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 138.24,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 59.92,
+      "kv_per_req_gb": 0.0114,
+      "c_memory": 5249,
+      "c_speed": 1024,
+      "c_effective": 1024,
+      "pred_prefill_b1_ms": 15.64,
+      "pred_prefill_ms": 124.54,
+      "pred_decode_ms": {
+        "B1": 0.651,
+        "B8": 2.265,
+        "B32": 6.161
+      },
+      "pred_decode_geomean_ms": 2.087,
+      "pred_b1_tps": 1536.2,
+      "chip_s_prefill": 0.0626,
+      "chip_s_decode": 0.0448,
+      "tpm": 2575311.5,
+      "joint_perf_score": 5.5951,
+      "per_gpu_efficiency": 1.3988
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 2,
+        "dp_size": 2,
+        "ep_size": 2,
+        "moe_tp_size": 2,
+        "enable_dp_attention": true
+      },
+      "label": "tp4_ep2_dp2",
+      "cli_flags": [
+        "--tp-size",
+        "4",
+        "--ep-size",
+        "2",
+        "--enable-dp-attention",
+        "--dp-size",
+        "2"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 138.24,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 59.92,
+      "kv_per_req_gb": 0.0114,
+      "c_memory": 5249,
+      "c_speed": 1024,
+      "c_effective": 1024,
+      "pred_prefill_b1_ms": 16.13,
+      "pred_prefill_ms": 128.29,
+      "pred_decode_ms": {
+        "B1": 0.825,
+        "B8": 3.155,
+        "B32": 8.202
+      },
+      "pred_decode_geomean_ms": 2.774,
+      "pred_b1_tps": 1212.0,
+      "chip_s_prefill": 0.0645,
+      "chip_s_decode": 0.0451,
+      "tpm": 2521822.8,
+      "joint_perf_score": 4.5431,
+      "per_gpu_efficiency": 1.1358
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 2,
+        "dp_size": 2,
+        "ep_size": 4,
+        "moe_tp_size": 1,
+        "enable_dp_attention": true
+      },
+      "label": "tp4_ep4_dp2",
+      "cli_flags": [
+        "--tp-size",
+        "4",
+        "--ep-size",
+        "4",
+        "--enable-dp-attention",
+        "--dp-size",
+        "2"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 138.24,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 59.92,
+      "kv_per_req_gb": 0.0114,
+      "c_memory": 5249,
+      "c_speed": 1024,
+      "c_effective": 1024,
+      "pred_prefill_b1_ms": 16.11,
+      "pred_prefill_ms": 128.27,
+      "pred_decode_ms": {
+        "B1": 1.025,
+        "B8": 4.311,
+        "B32": 10.489
+      },
+      "pred_decode_geomean_ms": 3.592,
+      "pred_b1_tps": 975.2,
+      "chip_s_prefill": 0.0644,
+      "chip_s_decode": 0.045,
+      "tpm": 2525692.4,
+      "joint_perf_score": 3.7916,
+      "per_gpu_efficiency": 0.9479
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 1,
+        "dp_size": 4,
+        "ep_size": 1,
+        "moe_tp_size": 4,
+        "enable_dp_attention": true
+      },
+      "label": "tp4_dp4",
+      "cli_flags": [
+        "--tp-size",
+        "4",
+        "--enable-dp-attention",
+        "--dp-size",
+        "4"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 140.58,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 57.58,
+      "kv_per_req_gb": 0.0057,
+      "c_memory": 10089,
+      "c_speed": 1024,
+      "c_effective": 1024,
+      "pred_prefill_b1_ms": 14.1,
+      "pred_prefill_ms": 112.39,
+      "pred_decode_ms": {
+        "B1": 0.915,
+        "B8": 2.512,
+        "B32": 6.355
+      },
+      "pred_decode_geomean_ms": 2.444,
+      "pred_b1_tps": 1093.0,
+      "chip_s_prefill": 0.0564,
+      "chip_s_decode": 0.0408,
+      "tpm": 2844432.1,
+      "joint_perf_score": 5.1648,
+      "per_gpu_efficiency": 1.2912
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 1,
+        "dp_size": 4,
+        "ep_size": 2,
+        "moe_tp_size": 2,
+        "enable_dp_attention": true
+      },
+      "label": "tp4_ep2_dp4",
+      "cli_flags": [
+        "--tp-size",
+        "4",
+        "--ep-size",
+        "2",
+        "--enable-dp-attention",
+        "--dp-size",
+        "4"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 140.58,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 57.58,
+      "kv_per_req_gb": 0.0057,
+      "c_memory": 10089,
+      "c_speed": 1024,
+      "c_effective": 1024,
+      "pred_prefill_b1_ms": 14.71,
+      "pred_prefill_ms": 117.08,
+      "pred_decode_ms": {
+        "B1": 1.089,
+        "B8": 3.402,
+        "B32": 8.396
+      },
+      "pred_decode_geomean_ms": 3.145,
+      "pred_b1_tps": 918.4,
+      "chip_s_prefill": 0.0588,
+      "chip_s_decode": 0.0412,
+      "tpm": 2764750.0,
+      "joint_perf_score": 4.2769,
+      "per_gpu_efficiency": 1.0692
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 1,
+        "dp_size": 4,
+        "ep_size": 4,
+        "moe_tp_size": 1,
+        "enable_dp_attention": true
+      },
+      "label": "tp4_ep4_dp4",
+      "cli_flags": [
+        "--tp-size",
+        "4",
+        "--ep-size",
+        "4",
+        "--enable-dp-attention",
+        "--dp-size",
+        "4"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 140.58,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 57.58,
+      "kv_per_req_gb": 0.0057,
+      "c_memory": 10089,
+      "c_speed": 1024,
+      "c_effective": 1024,
+      "pred_prefill_b1_ms": 14.68,
+      "pred_prefill_ms": 117.05,
+      "pred_decode_ms": {
+        "B1": 1.289,
+        "B8": 4.558,
+        "B32": 10.683
+      },
+      "pred_decode_geomean_ms": 3.974,
+      "pred_b1_tps": 775.6,
+      "chip_s_prefill": 0.0587,
+      "chip_s_decode": 0.0411,
+      "tpm": 2769401.7,
+      "joint_perf_score": 3.6309,
+      "per_gpu_efficiency": 0.9077
+    }
+  ],
+  "tier2_evaluated": [
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 4,
+        "dp_size": 1,
+        "ep_size": 1,
+        "moe_tp_size": 4,
+        "enable_dp_attention": false
+      },
+      "label": "tp4",
+      "cli_flags": [
+        "--tp-size",
+        "4"
+      ],
+      "tier": "measured_micro",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 137.06,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 61.09,
+      "kv_per_req_gb": 0.0228,
+      "c_memory": 2676,
+      "c_speed": 226,
+      "c_effective": 226,
+      "pred_prefill_b1_ms": 25.35,
+      "pred_prefill_ms": 158.94,
+      "pred_decode_ms": {
+        "B1": 3.788,
+        "B8": 5.681,
+        "B32": 10.949
+      },
+      "pred_decode_geomean_ms": 6.176,
+      "pred_b1_tps": 264.0,
+      "chip_s_prefill": 0.1014,
+      "chip_s_decode": 0.2264,
+      "tpm": 843493.7,
+      "joint_perf_score": 2.4328,
+      "per_gpu_efficiency": 0.6082,
+      "tier1_theoretical": {
+        "joint_perf_score": 5.963,
+        "tpm": 2185823.8,
+        "pred_prefill_ms": 135.69,
+        "pred_decode_geomean_ms": 1.836,
+        "pred_b1_tps": 2098.2
+      },
+      "tier1_to_tier2_retention": 0.408
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 1,
+        "dp_size": 4,
+        "ep_size": 1,
+        "moe_tp_size": 4,
+        "enable_dp_attention": true
+      },
+      "label": "tp4_dp4",
+      "cli_flags": [
+        "--tp-size",
+        "4",
+        "--enable-dp-attention",
+        "--dp-size",
+        "4"
+      ],
+      "tier": "measured_micro",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 140.58,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 57.58,
+      "kv_per_req_gb": 0.0057,
+      "c_memory": 10089,
+      "c_speed": 277,
+      "c_effective": 277,
+      "pred_prefill_b1_ms": 21.31,
+      "pred_prefill_ms": 137.87,
+      "pred_decode_ms": {
+        "B1": 4.515,
+        "B8": 6.405,
+        "B32": 11.371
+      },
+      "pred_decode_geomean_ms": 6.902,
+      "pred_b1_tps": 221.5,
+      "chip_s_prefill": 0.0852,
+      "chip_s_decode": 0.1847,
+      "tpm": 1024107.9,
+      "joint_perf_score": 2.3489,
+      "per_gpu_efficiency": 0.5872,
+      "tier1_theoretical": {
+        "joint_perf_score": 5.1648,
+        "tpm": 2844432.1,
+        "pred_prefill_ms": 112.39,
+        "pred_decode_geomean_ms": 2.444,
+        "pred_b1_tps": 1093.0
+      },
+      "tier1_to_tier2_retention": 0.4548
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 2,
+        "dp_size": 2,
+        "ep_size": 1,
+        "moe_tp_size": 4,
+        "enable_dp_attention": true
+      },
+      "label": "tp4_dp2",
+      "cli_flags": [
+        "--tp-size",
+        "4",
+        "--enable-dp-attention",
+        "--dp-size",
+        "2"
+      ],
+      "tier": "measured_micro",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 138.24,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 59.92,
+      "kv_per_req_gb": 0.0114,
+      "c_memory": 5249,
+      "c_speed": 245,
+      "c_effective": 245,
+      "pred_prefill_b1_ms": 24.0,
+      "pred_prefill_ms": 148.05,
+      "pred_decode_ms": {
+        "B1": 4.521,
+        "B8": 6.354,
+        "B32": 11.435
+      },
+      "pred_decode_geomean_ms": 6.9,
+      "pred_b1_tps": 221.2,
+      "chip_s_prefill": 0.096,
+      "chip_s_decode": 0.2089,
+      "tpm": 906667.6,
+      "joint_perf_score": 2.2998,
+      "per_gpu_efficiency": 0.5749,
+      "tier1_theoretical": {
+        "joint_perf_score": 5.5951,
+        "tpm": 2575311.5,
+        "pred_prefill_ms": 124.54,
+        "pred_decode_geomean_ms": 2.087,
+        "pred_b1_tps": 1536.2
+      },
+      "tier1_to_tier2_retention": 0.411
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 1,
+        "dp_size": 4,
+        "ep_size": 2,
+        "moe_tp_size": 2,
+        "enable_dp_attention": true
+      },
+      "label": "tp4_ep2_dp4",
+      "cli_flags": [
+        "--tp-size",
+        "4",
+        "--ep-size",
+        "2",
+        "--enable-dp-attention",
+        "--dp-size",
+        "4"
+      ],
+      "tier": "measured_micro",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 140.58,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 57.58,
+      "kv_per_req_gb": 0.0057,
+      "c_memory": 10089,
+      "c_speed": 203,
+      "c_effective": 203,
+      "pred_prefill_b1_ms": 22.82,
+      "pred_prefill_ms": 159.99,
+      "pred_decode_ms": {
+        "B1": 4.64,
+        "B8": 7.184,
+        "B32": 13.725
+      },
+      "pred_decode_geomean_ms": 7.705,
+      "pred_b1_tps": 215.5,
+      "chip_s_prefill": 0.0913,
+      "chip_s_decode": 0.2521,
+      "tpm": 805074.2,
+      "joint_perf_score": 2.0798,
+      "per_gpu_efficiency": 0.52,
+      "tier1_theoretical": {
+        "joint_perf_score": 4.2769,
+        "tpm": 2764750.0,
+        "pred_prefill_ms": 117.08,
+        "pred_decode_geomean_ms": 3.145,
+        "pred_b1_tps": 918.4
+      },
+      "tier1_to_tier2_retention": 0.4863
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 2,
+        "dp_size": 2,
+        "ep_size": 2,
+        "moe_tp_size": 2,
+        "enable_dp_attention": true
+      },
+      "label": "tp4_ep2_dp2",
+      "cli_flags": [
+        "--tp-size",
+        "4",
+        "--ep-size",
+        "2",
+        "--enable-dp-attention",
+        "--dp-size",
+        "2"
+      ],
+      "tier": "measured_micro",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 138.24,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 59.92,
+      "kv_per_req_gb": 0.0114,
+      "c_memory": 5249,
+      "c_speed": 163,
+      "c_effective": 163,
+      "pred_prefill_b1_ms": 25.73,
+      "pred_prefill_ms": 169.62,
+      "pred_decode_ms": {
+        "B1": 5.135,
+        "B8": 7.616,
+        "B32": 14.273
+      },
+      "pred_decode_geomean_ms": 8.234,
+      "pred_b1_tps": 194.7,
+      "chip_s_prefill": 0.1029,
+      "chip_s_decode": 0.314,
+      "tpm": 663098.9,
+      "joint_perf_score": 1.9509,
+      "per_gpu_efficiency": 0.4877,
+      "tier1_theoretical": {
+        "joint_perf_score": 4.5431,
+        "tpm": 2521822.8,
+        "pred_prefill_ms": 128.29,
+        "pred_decode_geomean_ms": 2.774,
+        "pred_b1_tps": 1212.0
+      },
+      "tier1_to_tier2_retention": 0.4294
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 4,
+        "dp_size": 1,
+        "ep_size": 2,
+        "moe_tp_size": 2,
+        "enable_dp_attention": false
+      },
+      "label": "tp4_ep2",
+      "cli_flags": [
+        "--tp-size",
+        "4",
+        "--ep-size",
+        "2"
+      ],
+      "tier": "measured_micro",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 137.06,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 61.09,
+      "kv_per_req_gb": 0.0228,
+      "c_memory": 2676,
+      "c_speed": 136,
+      "c_effective": 136,
+      "pred_prefill_b1_ms": 28.82,
+      "pred_prefill_ms": 186.1,
+      "pred_decode_ms": {
+        "B1": 5.383,
+        "B8": 7.883,
+        "B32": 14.694
+      },
+      "pred_decode_geomean_ms": 8.543,
+      "pred_b1_tps": 185.8,
+      "chip_s_prefill": 0.1153,
+      "chip_s_decode": 0.3762,
+      "tpm": 562565.9,
+      "joint_perf_score": 1.849,
+      "per_gpu_efficiency": 0.4622,
+      "tier1_theoretical": {
+        "joint_perf_score": 4.6413,
+        "tpm": 2086567.1,
+        "pred_prefill_ms": 143.21,
+        "pred_decode_geomean_ms": 2.567,
+        "pred_b1_tps": 1472.9
+      },
+      "tier1_to_tier2_retention": 0.3983
+    }
+  ],
+  "all_evaluated": [
+    {
+      "config": {
+        "gpus": 1,
+        "tp_size": 1,
+        "attn_tp_size": 1,
+        "dp_size": 1,
+        "ep_size": 1,
+        "moe_tp_size": 1,
+        "enable_dp_attention": false
+      },
+      "label": "tp1",
+      "cli_flags": [
+        "--tp-size",
+        "1"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": false,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": false,
+      "weight_per_gpu_gb": 548.26,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 0.0,
+      "kv_per_req_gb": 0.0228,
+      "c_memory": 0,
+      "c_speed": 1,
+      "c_effective": 0,
+      "pred_prefill_b1_ms": 41.72,
+      "pred_prefill_ms": 333.77,
+      "pred_decode_ms": {
+        "B1": 1.654,
+        "B8": 8.042,
+        "B32": 23.328
+      },
+      "pred_decode_geomean_ms": 6.77,
+      "pred_b1_tps": 604.6,
+      "chip_s_prefill": null,
+      "chip_s_decode": null,
+      "tpm": 0.0,
+      "joint_perf_score": 1.8262,
+      "per_gpu_efficiency": 1.8262
+    },
+    {
+      "config": {
+        "gpus": 2,
+        "tp_size": 2,
+        "attn_tp_size": 2,
+        "dp_size": 1,
+        "ep_size": 1,
+        "moe_tp_size": 2,
+        "enable_dp_attention": false
+      },
+      "label": "tp2",
+      "cli_flags": [
+        "--tp-size",
+        "2"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": false,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": false,
+      "weight_per_gpu_gb": 274.13,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 0.0,
+      "kv_per_req_gb": 0.0228,
+      "c_memory": 0,
+      "c_speed": 1,
+      "c_effective": 0,
+      "pred_prefill_b1_ms": 26.51,
+      "pred_prefill_ms": 211.68,
+      "pred_decode_ms": {
+        "B1": 0.888,
+        "B8": 4.117,
+        "B32": 11.881
+      },
+      "pred_decode_geomean_ms": 3.515,
+      "pred_b1_tps": 1126.1,
+      "chip_s_prefill": null,
+      "chip_s_decode": null,
+      "tpm": 0.0,
+      "joint_perf_score": 3.3123,
+      "per_gpu_efficiency": 1.6562
+    },
+    {
+      "config": {
+        "gpus": 2,
+        "tp_size": 2,
+        "attn_tp_size": 2,
+        "dp_size": 1,
+        "ep_size": 2,
+        "moe_tp_size": 1,
+        "enable_dp_attention": false
+      },
+      "label": "tp2_ep2",
+      "cli_flags": [
+        "--tp-size",
+        "2",
+        "--ep-size",
+        "2"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": false,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": false,
+      "weight_per_gpu_gb": 274.13,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 0.0,
+      "kv_per_req_gb": 0.0228,
+      "c_memory": 0,
+      "c_speed": 1,
+      "c_effective": 0,
+      "pred_prefill_b1_ms": 29.33,
+      "pred_prefill_ms": 234.08,
+      "pred_decode_ms": {
+        "B1": 1.209,
+        "B8": 5.872,
+        "B32": 15.949
+      },
+      "pred_decode_geomean_ms": 4.838,
+      "pred_b1_tps": 827.2,
+      "chip_s_prefill": null,
+      "chip_s_decode": null,
+      "tpm": 0.0,
+      "joint_perf_score": 2.57,
+      "per_gpu_efficiency": 1.285
+    },
+    {
+      "config": {
+        "gpus": 2,
+        "tp_size": 2,
+        "attn_tp_size": 1,
+        "dp_size": 2,
+        "ep_size": 1,
+        "moe_tp_size": 2,
+        "enable_dp_attention": true
+      },
+      "label": "tp2_dp2",
+      "cli_flags": [
+        "--tp-size",
+        "2",
+        "--enable-dp-attention",
+        "--dp-size",
+        "2"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": false,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": false,
+      "weight_per_gpu_gb": 276.47,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 0.0,
+      "kv_per_req_gb": 0.0114,
+      "c_memory": 0,
+      "c_speed": 1,
+      "c_effective": 0,
+      "pred_prefill_b1_ms": 24.18,
+      "pred_prefill_ms": 193.04,
+      "pred_decode_ms": {
+        "B1": 1.18,
+        "B8": 4.376,
+        "B32": 12.038
+      },
+      "pred_decode_geomean_ms": 3.961,
+      "pred_b1_tps": 847.4,
+      "chip_s_prefill": null,
+      "chip_s_decode": null,
+      "tpm": 0.0,
+      "joint_perf_score": 3.132,
+      "per_gpu_efficiency": 1.566
+    },
+    {
+      "config": {
+        "gpus": 2,
+        "tp_size": 2,
+        "attn_tp_size": 1,
+        "dp_size": 2,
+        "ep_size": 2,
+        "moe_tp_size": 1,
+        "enable_dp_attention": true
+      },
+      "label": "tp2_ep2_dp2",
+      "cli_flags": [
+        "--tp-size",
+        "2",
+        "--ep-size",
+        "2",
+        "--enable-dp-attention",
+        "--dp-size",
+        "2"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": false,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": false,
+      "weight_per_gpu_gb": 276.47,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 0.0,
+      "kv_per_req_gb": 0.0114,
+      "c_memory": 0,
+      "c_speed": 1,
+      "c_effective": 0,
+      "pred_prefill_b1_ms": 26.51,
+      "pred_prefill_ms": 211.68,
+      "pred_decode_ms": {
+        "B1": 1.473,
+        "B8": 6.102,
+        "B32": 16.074
+      },
+      "pred_decode_geomean_ms": 5.247,
+      "pred_b1_tps": 679.0,
+      "chip_s_prefill": null,
+      "chip_s_decode": null,
+      "tpm": 0.0,
+      "joint_perf_score": 2.5023,
+      "per_gpu_efficiency": 1.2511
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 4,
+        "dp_size": 1,
+        "ep_size": 1,
+        "moe_tp_size": 4,
+        "enable_dp_attention": false
+      },
+      "label": "tp4",
+      "cli_flags": [
+        "--tp-size",
+        "4"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 137.06,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 61.09,
+      "kv_per_req_gb": 0.0228,
+      "c_memory": 2676,
+      "c_speed": 876,
+      "c_effective": 876,
+      "pred_prefill_b1_ms": 17.01,
+      "pred_prefill_ms": 135.69,
+      "pred_decode_ms": {
+        "B1": 0.477,
+        "B8": 2.123,
+        "B32": 6.115
+      },
+      "pred_decode_geomean_ms": 1.836,
+      "pred_b1_tps": 2098.2,
+      "chip_s_prefill": 0.068,
+      "chip_s_decode": 0.0584,
+      "tpm": 2185823.8,
+      "joint_perf_score": 5.963,
+      "per_gpu_efficiency": 1.4908
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 4,
+        "dp_size": 1,
+        "ep_size": 2,
+        "moe_tp_size": 2,
+        "enable_dp_attention": false
+      },
+      "label": "tp4_ep2",
+      "cli_flags": [
+        "--tp-size",
+        "4",
+        "--ep-size",
+        "2"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 137.06,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 61.09,
+      "kv_per_req_gb": 0.0228,
+      "c_memory": 2676,
+      "c_speed": 846,
+      "c_effective": 846,
+      "pred_prefill_b1_ms": 18.0,
+      "pred_prefill_ms": 143.21,
+      "pred_decode_ms": {
+        "B1": 0.679,
+        "B8": 3.042,
+        "B32": 8.187
+      },
+      "pred_decode_geomean_ms": 2.567,
+      "pred_b1_tps": 1472.9,
+      "chip_s_prefill": 0.072,
+      "chip_s_decode": 0.0605,
+      "tpm": 2086567.1,
+      "joint_perf_score": 4.6413,
+      "per_gpu_efficiency": 1.1603
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 4,
+        "dp_size": 1,
+        "ep_size": 4,
+        "moe_tp_size": 1,
+        "enable_dp_attention": false
+      },
+      "label": "tp4_ep4",
+      "cli_flags": [
+        "--tp-size",
+        "4",
+        "--ep-size",
+        "4"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 137.06,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 61.09,
+      "kv_per_req_gb": 0.0228,
+      "c_memory": 2676,
+      "c_speed": 849,
+      "c_effective": 849,
+      "pred_prefill_b1_ms": 17.97,
+      "pred_prefill_ms": 143.18,
+      "pred_decode_ms": {
+        "B1": 0.879,
+        "B8": 4.198,
+        "B32": 10.474
+      },
+      "pred_decode_geomean_ms": 3.381,
+      "pred_b1_tps": 1137.3,
+      "chip_s_prefill": 0.0719,
+      "chip_s_decode": 0.0603,
+      "tpm": 2091719.5,
+      "joint_perf_score": 3.8274,
+      "per_gpu_efficiency": 0.9568
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 2,
+        "dp_size": 2,
+        "ep_size": 1,
+        "moe_tp_size": 4,
+        "enable_dp_attention": true
+      },
+      "label": "tp4_dp2",
+      "cli_flags": [
+        "--tp-size",
+        "4",
+        "--enable-dp-attention",
+        "--dp-size",
+        "2"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 138.24,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 59.92,
+      "kv_per_req_gb": 0.0114,
+      "c_memory": 5249,
+      "c_speed": 1024,
+      "c_effective": 1024,
+      "pred_prefill_b1_ms": 15.64,
+      "pred_prefill_ms": 124.54,
+      "pred_decode_ms": {
+        "B1": 0.651,
+        "B8": 2.265,
+        "B32": 6.161
+      },
+      "pred_decode_geomean_ms": 2.087,
+      "pred_b1_tps": 1536.2,
+      "chip_s_prefill": 0.0626,
+      "chip_s_decode": 0.0448,
+      "tpm": 2575311.5,
+      "joint_perf_score": 5.5951,
+      "per_gpu_efficiency": 1.3988
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 2,
+        "dp_size": 2,
+        "ep_size": 2,
+        "moe_tp_size": 2,
+        "enable_dp_attention": true
+      },
+      "label": "tp4_ep2_dp2",
+      "cli_flags": [
+        "--tp-size",
+        "4",
+        "--ep-size",
+        "2",
+        "--enable-dp-attention",
+        "--dp-size",
+        "2"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 138.24,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 59.92,
+      "kv_per_req_gb": 0.0114,
+      "c_memory": 5249,
+      "c_speed": 1024,
+      "c_effective": 1024,
+      "pred_prefill_b1_ms": 16.13,
+      "pred_prefill_ms": 128.29,
+      "pred_decode_ms": {
+        "B1": 0.825,
+        "B8": 3.155,
+        "B32": 8.202
+      },
+      "pred_decode_geomean_ms": 2.774,
+      "pred_b1_tps": 1212.0,
+      "chip_s_prefill": 0.0645,
+      "chip_s_decode": 0.0451,
+      "tpm": 2521822.8,
+      "joint_perf_score": 4.5431,
+      "per_gpu_efficiency": 1.1358
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 2,
+        "dp_size": 2,
+        "ep_size": 4,
+        "moe_tp_size": 1,
+        "enable_dp_attention": true
+      },
+      "label": "tp4_ep4_dp2",
+      "cli_flags": [
+        "--tp-size",
+        "4",
+        "--ep-size",
+        "4",
+        "--enable-dp-attention",
+        "--dp-size",
+        "2"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 138.24,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 59.92,
+      "kv_per_req_gb": 0.0114,
+      "c_memory": 5249,
+      "c_speed": 1024,
+      "c_effective": 1024,
+      "pred_prefill_b1_ms": 16.11,
+      "pred_prefill_ms": 128.27,
+      "pred_decode_ms": {
+        "B1": 1.025,
+        "B8": 4.311,
+        "B32": 10.489
+      },
+      "pred_decode_geomean_ms": 3.592,
+      "pred_b1_tps": 975.2,
+      "chip_s_prefill": 0.0644,
+      "chip_s_decode": 0.045,
+      "tpm": 2525692.4,
+      "joint_perf_score": 3.7916,
+      "per_gpu_efficiency": 0.9479
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 1,
+        "dp_size": 4,
+        "ep_size": 1,
+        "moe_tp_size": 4,
+        "enable_dp_attention": true
+      },
+      "label": "tp4_dp4",
+      "cli_flags": [
+        "--tp-size",
+        "4",
+        "--enable-dp-attention",
+        "--dp-size",
+        "4"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 140.58,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 57.58,
+      "kv_per_req_gb": 0.0057,
+      "c_memory": 10089,
+      "c_speed": 1024,
+      "c_effective": 1024,
+      "pred_prefill_b1_ms": 14.1,
+      "pred_prefill_ms": 112.39,
+      "pred_decode_ms": {
+        "B1": 0.915,
+        "B8": 2.512,
+        "B32": 6.355
+      },
+      "pred_decode_geomean_ms": 2.444,
+      "pred_b1_tps": 1093.0,
+      "chip_s_prefill": 0.0564,
+      "chip_s_decode": 0.0408,
+      "tpm": 2844432.1,
+      "joint_perf_score": 5.1648,
+      "per_gpu_efficiency": 1.2912
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 1,
+        "dp_size": 4,
+        "ep_size": 2,
+        "moe_tp_size": 2,
+        "enable_dp_attention": true
+      },
+      "label": "tp4_ep2_dp4",
+      "cli_flags": [
+        "--tp-size",
+        "4",
+        "--ep-size",
+        "2",
+        "--enable-dp-attention",
+        "--dp-size",
+        "4"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 140.58,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 57.58,
+      "kv_per_req_gb": 0.0057,
+      "c_memory": 10089,
+      "c_speed": 1024,
+      "c_effective": 1024,
+      "pred_prefill_b1_ms": 14.71,
+      "pred_prefill_ms": 117.08,
+      "pred_decode_ms": {
+        "B1": 1.089,
+        "B8": 3.402,
+        "B32": 8.396
+      },
+      "pred_decode_geomean_ms": 3.145,
+      "pred_b1_tps": 918.4,
+      "chip_s_prefill": 0.0588,
+      "chip_s_decode": 0.0412,
+      "tpm": 2764750.0,
+      "joint_perf_score": 4.2769,
+      "per_gpu_efficiency": 1.0692
+    },
+    {
+      "config": {
+        "gpus": 4,
+        "tp_size": 4,
+        "attn_tp_size": 1,
+        "dp_size": 4,
+        "ep_size": 4,
+        "moe_tp_size": 1,
+        "enable_dp_attention": true
+      },
+      "label": "tp4_ep4_dp4",
+      "cli_flags": [
+        "--tp-size",
+        "4",
+        "--ep-size",
+        "4",
+        "--enable-dp-attention",
+        "--dp-size",
+        "4"
+      ],
+      "tier": "theoretical",
+      "fits_hbm": true,
+      "meets_ttft_sla": true,
+      "meets_decode_sla": true,
+      "meets_sla": true,
+      "weight_per_gpu_gb": 140.58,
+      "usable_per_gpu_gb": 214.15,
+      "kv_free_gb": 57.58,
+      "kv_per_req_gb": 0.0057,
+      "c_memory": 10089,
+      "c_speed": 1024,
+      "c_effective": 1024,
+      "pred_prefill_b1_ms": 14.68,
+      "pred_prefill_ms": 117.05,
+      "pred_decode_ms": {
+        "B1": 1.289,
+        "B8": 4.558,
+        "B32": 10.683
+      },
+      "pred_decode_geomean_ms": 3.974,
+      "pred_b1_tps": 775.6,
+      "chip_s_prefill": 0.0587,
+      "chip_s_decode": 0.0411,
+      "tpm": 2769401.7,
+      "joint_perf_score": 3.6309,
+      "per_gpu_efficiency": 0.9077
+    }
+  ]
+}

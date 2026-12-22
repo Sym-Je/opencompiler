@@ -85,9 +85,13 @@ def build_subset_manifest(config: dict[str, Any], selected: list[int]) -> dict[s
 
     def _remap_text_block(src: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {layer_key: len(selected)}
-        # Remap any per-layer array of length `count` (e.g. layer_types, compress_ratios)
+        n_mtp = int(src.get("num_nextn_predict_layers") or 0)
+        # Disable MTP/speculative head layers on truncated Fast-Tier subset so target layer IDs stay in bounds
+        if n_mtp > 0:
+            out["num_nextn_predict_layers"] = 0
+        # Remap any per-layer array of length `count` (or `count + n_mtp`, e.g. compress_ratios)
         for k, v in src.items():
-            if isinstance(v, list) and len(v) == count and not k.endswith("_layer_ids"):
+            if isinstance(v, list) and len(v) in (count, count + n_mtp) and not k.endswith("_layer_ids"):
                 out[k] = [v[i] for i in selected]
         # Remap any layer-index list (`*_layer_ids` and `mlp_only_layers`)
         for k, v in src.items():

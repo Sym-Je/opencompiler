@@ -177,8 +177,8 @@ def model_spec_from_hf_config(model_path: str | Path) -> ModelSpec:
     # Appendix D.1 key restrictions & cross-layer KV/index ownership
     sliding_window = int(tc.get("sliding_window") or 0)
     raw_cr = tc.get("compress_ratios")
-    if isinstance(raw_cr, list) and len(raw_cr) == n_layers:
-        compress_ratios = tuple(int(x) for x in raw_cr)
+    if isinstance(raw_cr, list) and len(raw_cr) >= n_layers:
+        compress_ratios = tuple(int(x) for x in raw_cr[:n_layers])
     else:
         compress_ratios = tuple(1 for _ in range(n_layers))
 
