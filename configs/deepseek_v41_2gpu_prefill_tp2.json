@@ -12,7 +12,7 @@
   },
   "fast_layers": 40,
   "mem_fraction": 0.80,
-  "staged_boot_timeout_s": 540,
+  "staged_boot_timeout_s": 720,
   "engine_kwargs": {
     "engram_config": {"placement": "cpu"},
     "cuda_graph_bs_decode": [1, 2, 4, 8]

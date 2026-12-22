@@ -247,9 +247,10 @@ class PersistentTierWorker:
         self._warmed_up = True
 
     @staticmethod
-    def _extract_extend_ms(meta: dict[str, Any] | None) -> float:
+    def _extract_extend_ms(meta: dict[str, Any] | None, *, include_idle: bool = False) -> float:
         buckets = (meta or {}).get("gpu_buckets") or {}
-        return sum(float(v.get("total_s", 0.0)) * 1000.0 for k, v in buckets.items() if str(k).startswith("extend/"))
+        prefixes = ("extend/", "idle/") if include_idle else ("extend/",)
+        return sum(float(v.get("total_s", 0.0)) * 1000.0 for k, v in buckets.items() if str(k).startswith(prefixes))
 
     def _measure_multi_bs_raw(
         self,
@@ -275,21 +276,35 @@ class PersistentTierWorker:
             out[int(bs)] = round(statistics.median(ms_vals), 4)
         return out
 
+    def _prefill_prompts_for_arm(self) -> list[str]:
+        """Build a DP-symmetric prefill cohort when DP-Attention is enabled so every DP rank
+        receives identical prompt lengths regardless of round-robin cursor phase (eliminates
+        artificial multi-rep CV jitter under DP-Attention while remaining 100% model-agnostic)."""
+        dp_size = int(getattr(self.backend, "dp_size", 1) or 1)
+        dpa = bool(getattr(self.backend, "enable_dp_attention", False))
+        if dpa and dp_size > 1 and self.prompts:
+            n_base = max(1, len(self.prompts) // dp_size)
+            base = self.prompts[:n_base]
+            return [f"[dp{r}] " + p for p in base for r in range(dp_size)]
+        return list(self.prompts)
+
     def _measure_prefill_arm(self, reps: int = 3) -> tuple[list[float], dict[str, Any]]:
         """Measure pure cold-cache Prefill (`extend/`) GPU ms across `reps` passes for paired A-B-A timing."""
         vals: list[float] = []
         last_meta: dict[str, Any] = {}
         self._set_token_lock("off")
+        pf_prompts = self._prefill_prompts_for_arm()
+        include_idle = bool(getattr(self.backend, "enable_dp_attention", False) and int(getattr(self.backend, "dp_size", 1) or 1) > 1)
         # One untimed cold prefill warmup populates any lazy model-owned prefill graphs (e.g. DecoderReplayTail)
         # cleared during direct_swap so candidate vs baseline prefill timings are 100% apples-to-apples!
         self.backend.flush_cache()
         self.backend.reset_timing()
-        self.backend.run_workload_sample(self.prompts, max_new_tokens=1, collect_logits=False)
+        self.backend.run_workload_sample(pf_prompts, max_new_tokens=1, collect_logits=False)
         for _ in range(max(1, reps)):
             self.backend.flush_cache()
             self.backend.reset_timing()
-            res = self.backend.run_workload_sample(self.prompts, max_new_tokens=1, collect_logits=False)
-            ext_ms = self._extract_extend_ms(res)
+            res = self.backend.run_workload_sample(pf_prompts, max_new_tokens=1, collect_logits=False)
+            ext_ms = self._extract_extend_ms(res, include_idle=include_idle)
             if ext_ms <= 0.0:
                 ext_ms = float(res.get("median_step_ms") or 0.0)
             if ext_ms > 0.0:
