@@ -145,6 +145,9 @@ class EngineBackendAdapter:
     def flush_cache(self) -> None:
         return None
 
+    def equalize_prefill_prompts(self, prompts: list[str], *, target_tokens: int = 4096) -> list[str]:
+        return list(prompts)
+
     def collect_multistep_decode_probe(self, prompts: list[str], *, steps: int = 8) -> list[dict[str, Any]]:
         return []
 
@@ -193,6 +196,8 @@ class PersistentTierWorker:
         self._stop = threading.Event()
         self._warmed_up = False
         self._anchor_baseline_ms: float | None = None
+        self._equalized_prefill_docs: list[str] | None = None
+        self._prefill_arm_seq: int = 0
         self._cached_ref_probes: dict[str, Any] | None = None
         self._calibrated_hidden_thresholds: dict[str, float] = {"min_cosine": 0.992, "max_rel_l2": 0.18}
         self._calibrated_slow_kv_thresholds: dict[str, Any] | None = None
@@ -276,31 +281,56 @@ class PersistentTierWorker:
             out[int(bs)] = round(statistics.median(ms_vals), 4)
         return out
 
-    def _prefill_prompts_for_arm(self) -> list[str]:
-        """Build a DP-symmetric prefill cohort when DP-Attention is enabled so every DP rank
-        receives identical prompt lengths regardless of round-robin cursor phase (eliminates
-        artificial multi-rep CV jitter under DP-Attention while remaining 100% model-agnostic)."""
+    def _prefill_prompts_for_arm(self, *, rep_idx: int = 0) -> list[str]:
+        """Build a cold-cache, DP-symmetric prefill cohort with unique per-request prefixes
+        so (a) zero accidental cross-request radix-cache hits occur inside a cold Prefill pass
+        even when `self.prompts` contains duplicate documents, and (b) every prompt has
+        identical token length so DP-Attention ranks receive identical loads regardless of
+        round-robin arrival order (eliminates multi-rep CV jitter, 100% model-agnostic)."""
+        if not self.prompts:
+            return []
         dp_size = int(getattr(self.backend, "dp_size", 1) or 1)
         dpa = bool(getattr(self.backend, "enable_dp_attention", False))
-        if dpa and dp_size > 1 and self.prompts:
-            n_base = max(1, len(self.prompts) // dp_size)
-            base = self.prompts[:n_base]
-            return [f"[dp{r}] " + p for p in base for r in range(dp_size)]
-        return list(self.prompts)
+        if self._equalized_prefill_docs is None:
+            unique_docs: list[str] = []
+            seen: set[str] = set()
+            for p in self.prompts:
+                if p not in seen:
+                    seen.add(p)
+                    unique_docs.append(p)
+            target_toks = int(self.objective.get("context_len") or 4096)
+            self._equalized_prefill_docs = self.backend.equalize_prefill_prompts(
+                unique_docs, target_tokens=target_toks
+            )
+        docs = self._equalized_prefill_docs or list(self.prompts)
+        seq = self._prefill_arm_seq
+        if dpa and dp_size > 1:
+            n_base = max(1, min(len(docs), max(1, len(self.prompts) // dp_size)))
+            base = docs[:n_base]
+            out: list[str] = []
+            idx = 0
+            for doc in base:
+                for _ in range(dp_size):
+                    out.append(f"[pf-{seq:06d}-{rep_idx:02d}-{idx:02d}] " + doc)
+                    idx += 1
+            return out
+        return [f"[pf-{seq:06d}-{rep_idx:02d}-{i:02d}] " + doc for i, doc in enumerate(docs)]
 
     def _measure_prefill_arm(self, reps: int = 3) -> tuple[list[float], dict[str, Any]]:
         """Measure pure cold-cache Prefill (`extend/`) GPU ms across `reps` passes for paired A-B-A timing."""
         vals: list[float] = []
         last_meta: dict[str, Any] = {}
         self._set_token_lock("off")
-        pf_prompts = self._prefill_prompts_for_arm()
+        self._prefill_arm_seq += 1
         include_idle = bool(getattr(self.backend, "enable_dp_attention", False) and int(getattr(self.backend, "dp_size", 1) or 1) > 1)
         # One untimed cold prefill warmup populates any lazy model-owned prefill graphs (e.g. DecoderReplayTail)
         # cleared during direct_swap so candidate vs baseline prefill timings are 100% apples-to-apples!
+        warm_prompts = self._prefill_prompts_for_arm(rep_idx=0)
         self.backend.flush_cache()
         self.backend.reset_timing()
-        self.backend.run_workload_sample(pf_prompts, max_new_tokens=1, collect_logits=False)
-        for _ in range(max(1, reps)):
+        self.backend.run_workload_sample(warm_prompts, max_new_tokens=1, collect_logits=False)
+        for rep_i in range(1, max(1, reps) + 1):
+            pf_prompts = self._prefill_prompts_for_arm(rep_idx=rep_i)
             self.backend.flush_cache()
             self.backend.reset_timing()
             res = self.backend.run_workload_sample(pf_prompts, max_new_tokens=1, collect_logits=False)

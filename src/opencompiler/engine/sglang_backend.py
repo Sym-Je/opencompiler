@@ -187,6 +187,22 @@ class SGLangEngineBackend(EngineBackendAdapter):
         if callable(fn):
             fn()
 
+    def equalize_prefill_prompts(self, prompts: list[str], *, target_tokens: int = 4096) -> list[str]:
+        """Truncate unique prompts to identical token count via the resident tokenizer so
+        cold-cache Prefill arms have deterministic per-rank load under DP-Attention."""
+        tok = getattr(getattr(self.engine, "tokenizer_manager", None), "tokenizer", None)
+        if tok is None or not prompts:
+            return list(prompts)
+        try:
+            encoded = [tok.encode(p, add_special_tokens=False) for p in prompts]
+            if not encoded:
+                return list(prompts)
+            min_len = min(len(ids) for ids in encoded)
+            tgt = max(64, min(int(target_tokens), min_len))
+            return [tok.decode(ids[:tgt], skip_special_tokens=True) for ids in encoded]
+        except Exception:
+            return list(prompts)
+
     def run_workload_sample(
         self,
         prompts: list[str],
