@@ -275,6 +275,11 @@ class PersistentTierWorker:
         """Measure pure cold-cache Prefill (`extend/`) GPU ms (used for `prefill` and `joint` objectives)."""
         vals: list[float] = []
         self._set_token_lock("off")
+        # One untimed cold prefill warmup populates any lazy model-owned prefill graphs (e.g. DecoderReplayTail)
+        # cleared during direct_swap so candidate vs baseline prefill timings are 100% apples-to-apples!
+        self.backend.flush_cache()
+        self.backend.reset_timing()
+        self.backend.run_workload_sample(self.prompts, max_new_tokens=1, collect_logits=False)
         for _ in range(max(1, reps)):
             self.backend.flush_cache()
             self.backend.reset_timing()
@@ -342,11 +347,14 @@ class PersistentTierWorker:
                             max_step1_js=999.0, min_token_match_rate=0.0,
                         )
                         base_match = float(dec_self.get("token_match_rate", 0.80))
+                        base_s1_top1 = float((dec_self.get("step1_decode_check") or {}).get("top1_agreement", 0.875))
                         self._calibrated_decode_thresholds = {
                             "min_token_match_rate": round(min(0.55, max(0.40, base_match * 0.72)), 4),
+                            "min_step1_top1": round(min(0.875, max(0.625, base_s1_top1 - 0.125)), 4),
                         }
                         self._calibration_report["slow_decode8"] = {
                             "baseline_noise_match_rate": base_match,
+                            "baseline_noise_step1_top1": base_s1_top1,
                             "thresholds": dict(self._calibrated_decode_thresholds),
                         }
                 try:
