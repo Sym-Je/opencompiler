@@ -570,31 +570,31 @@ class _NullRpcSocket:
     `sock_recv(self.recv_from_rpc, zmq.NOBLOCK)` exits cleanly via `zmq.Again`
     and `sock_send(self.recv_from_rpc, output)` never emits duplicate replies."""
 
-    def recv_pyobj(self, flags: int = 0) -> Any:
+    def recv_pyobj(self, *args: Any, **kwargs: Any) -> Any:
         import zmq
 
         raise zmq.Again()
 
-    def recv(self, flags: int = 0) -> bytes:
+    def recv(self, *args: Any, **kwargs: Any) -> bytes:
         import zmq
 
         raise zmq.Again()
 
-    def recv_multipart(self, flags: int = 0) -> list[bytes]:
+    def recv_multipart(self, *args: Any, **kwargs: Any) -> list[bytes]:
         import zmq
 
         raise zmq.Again()
 
-    def send_pyobj(self, obj: Any, flags: int = 0) -> None:
+    def send_pyobj(self, *args: Any, **kwargs: Any) -> None:
         return None
 
-    def send(self, data: Any, flags: int = 0) -> None:
+    def send(self, *args: Any, **kwargs: Any) -> None:
         return None
 
-    def send_multipart(self, msg_parts: Any, flags: int = 0) -> None:
+    def send_multipart(self, *args: Any, **kwargs: Any) -> None:
         return None
 
-    def close(self, linger: int | None = None) -> None:
+    def close(self, *args: Any, **kwargs: Any) -> None:
         return None
 
 
