@@ -146,12 +146,14 @@ def register_sglang_layer_subset_hook(hook_registry: Any, hook_type: Any) -> boo
     if ENV_LAYER_SUBSET not in os.environ:
         return False
 
-    def _load_weights(original: Any, loader: Any, model_config: Any, model: Any) -> Iterator[tuple[str, Any]]:
+    def _load_weights(original: Any, loader: Any, *args: Any, **kwargs: Any) -> Iterator[tuple[str, Any]]:
         manifest = json.loads(os.environ[ENV_LAYER_SUBSET])
-        yield from remap_weight_stream(original(loader, model_config, model), manifest)
+        yield from remap_weight_stream(original(loader, *args, **kwargs), manifest)
 
+    # Hook `_get_weights_iterator` so BOTH `load_model -> _get_all_weights` and `commit_model_weights`
+    # remap layer indices cleanly!
     hook_registry.register(
-        "sglang.srt.model_loader.loader.DefaultModelLoader._get_all_weights",
+        "sglang.srt.model_loader.loader.DefaultModelLoader._get_weights_iterator",
         _load_weights,
         hook_type.AROUND,
     )

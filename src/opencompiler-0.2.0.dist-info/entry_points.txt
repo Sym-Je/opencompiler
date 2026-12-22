@@ -1,0 +1,2 @@
+[sglang.srt.plugins]
+opencompiler = opencompiler.engine.plugin:register

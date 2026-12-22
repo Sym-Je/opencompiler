@@ -1,0 +1,4 @@
+Metadata-Version: 2.1
+Name: opencompiler
+Version: 0.2.0
+Summary: Model-agnostic, high-throughput, low-variance continual AI inference compiler for SGLang + Antigravity Gemini Neon.
