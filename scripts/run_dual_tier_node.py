@@ -26,12 +26,23 @@ def _kill_proc(p: subprocess.Popen | None) -> None:
     except ProcessLookupError:
         return
     try:
-        p.wait(timeout=15)
+        p.wait(timeout=5)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(p.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        try:
+            p.wait(timeout=3)
+        except Exception:
+            pass
+
+
+def _cleanup_stale_workers() -> None:
+    """Reap any orphaned run_tier / sglang processes from a prior generation inside this container."""
+    for pat in ("scripts/run_tier.py", "sglang::scheduler", "sglang::detokenizer", "sglang::data_parallel_controller"):
+        subprocess.run(["pkill", "-9", "-f", pat], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(3.0)
 
 
 def main() -> int:
@@ -135,6 +146,7 @@ def main() -> int:
         return False
 
     try:
+        _cleanup_stale_workers()
         # Clear stale endpoint files from any prior model/run
         for tier in tiers:
             ep_path = a.runtime_dir / "endpoints" / f"{tier}.json"
