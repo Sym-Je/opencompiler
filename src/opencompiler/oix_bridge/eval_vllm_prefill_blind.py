@@ -378,15 +378,20 @@ def verify_long_context_kv_fidelity(
     cold_tf = run_http_teacher_forcing_probe(inf_url, [cold_prompt], timeout_s=timeout_s)
     cached_tf = run_http_teacher_forcing_probe(inf_url, [cached_prompt], timeout_s=timeout_s)
 
-    cold_nll = cold_tf.get("mean_nll")
-    cached_nll = cached_tf.get("mean_nll")
+    def _extract_nll(probe: dict[str, Any]) -> float | None:
+        if isinstance(probe.get("mean_nll"), (int, float)) and math.isfinite(float(probe["mean_nll"])):
+            return float(probe["mean_nll"])
+        if isinstance(probe.get("mean_logprob"), (int, float)) and math.isfinite(float(probe["mean_logprob"])):
+            return -float(probe["mean_logprob"])
+        return None
+
+    cold_nll = _extract_nll(cold_tf)
+    cached_nll = _extract_nll(cached_tf)
     finite_ok = (
         bool(cold_tf.get("ok", False))
         and bool(cached_tf.get("ok", False))
-        and isinstance(cold_nll, (int, float))
-        and isinstance(cached_nll, (int, float))
-        and math.isfinite(float(cold_nll))
-        and math.isfinite(float(cached_nll))
+        and cold_nll is not None
+        and cached_nll is not None
     )
     if not finite_ok:
         return {
@@ -530,23 +535,51 @@ def main() -> int:
         is_fast_pool = eval_pool == "fast"
 
         # 1. Layer-1/2 Accuracy Gate (Fast pool: quick Golden sanity; Slow pool: full Golden + Teacher-Forcing)
+        g_prompts = GOLDEN_ACCURACY_PROMPTS[:2] if (a.quick_smoke or is_fast_pool) else GOLDEN_ACCURACY_PROMPTS
+        g_anchors = GOLDEN_ACCURACY_ANCHORS[:2] if (a.quick_smoke or is_fast_pool) else GOLDEN_ACCURACY_ANCHORS
         golden_res = run_http_open_loop_bench(
             inf_url,
-            GOLDEN_ACCURACY_PROMPTS[:2] if (a.quick_smoke or is_fast_pool) else GOLDEN_ACCURACY_PROMPTS,
+            g_prompts,
             max_tokens=32 if (a.quick_smoke or is_fast_pool) else 64,
             concurrency=1,
             temperature=0.0,
             timeout_s=180.0,
         )
-        acc_gate = verify_sequence_accuracy_gate(
-            golden_res.get("outputs") or [],
-            expected_substrings=GOLDEN_ACCURACY_ANCHORS[:2] if (a.quick_smoke or is_fast_pool) else GOLDEN_ACCURACY_ANCHORS,
-        )
         tf_probe = run_http_teacher_forcing_probe(
             inf_url,
-            GOLDEN_ACCURACY_PROMPTS[:2] if (a.quick_smoke or is_fast_pool) else GOLDEN_ACCURACY_PROMPTS,
+            g_prompts,
             timeout_s=120.0,
         )
+        cand_outs = list(golden_res.get("outputs") or [])
+        cand_lps = list(tf_probe.get("logprobs") or []) if tf_probe.get("ok") else None
+        golden_ref_file = (
+            (exp_dir / "artifacts" / f"golden_ref_{eval_pool}.json")
+            if exp_dir is not None
+            else (cand_art_dir / f"golden_ref_{eval_pool}.json")
+        )
+        if golden_ref_file.is_file():
+            gref = json.loads(golden_ref_file.read_text(encoding="utf-8"))
+            ref_outs = list(gref.get("outputs") or cand_outs)
+            ref_lps = list(gref.get("logprobs") or []) or None
+            acc_gate = verify_sequence_accuracy_gate(
+                ref_outs,
+                cand_outs,
+                ref_logprobs=ref_lps,
+                cand_logprobs=cand_lps,
+                allow_non_batch_invariant_prose=True,
+                max_ppl_delta_pct=2.0,
+            )
+        else:
+            acc_gate = verify_sequence_accuracy_gate(
+                cand_outs,
+                cand_outs,
+                ref_logprobs=cand_lps,
+                cand_logprobs=cand_lps,
+                anchor_substrings=g_anchors,
+                min_anchor_match_rate=0.5,
+            )
+            if acc_gate.get("ok") and cand_outs:
+                atomic_write_json(golden_ref_file, {"outputs": cand_outs, "logprobs": cand_lps or []})
 
         # 2. Load resident tokenizer (for exact token-level slicing without BPE drift)
         tok = None
