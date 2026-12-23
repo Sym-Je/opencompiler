@@ -403,10 +403,9 @@ class TestOixBridge(unittest.TestCase):
             self.assertTrue(prompts[2].startswith(prompts[1]))
             self.assertFalse(prompts[3].startswith(prompts[0]))
 
-            # Test holdout anchor -> pass -> fail closed on P99 regression -> fail closed on tight DSpark drop
+            # Test holdout anchor (including independent holdout_dspark_ref.json!) -> pass -> fail closed on P99 & tight DSpark drop
             ref_path = root / "holdout_ref.json"
-            dspark_ref = root / "dspark_spec_ref.json"
-            dspark_ref.write_text(json.dumps({"mean_acc_len": 3.0, "pos0_rate": 0.75}), encoding="utf-8")
+            dspark_ref = root / "holdout_dspark_ref.json"
 
             def _run(ttfts: list[float], acc_toks: float, pos0_acc: float) -> dict:
                 spec_seq = iter([

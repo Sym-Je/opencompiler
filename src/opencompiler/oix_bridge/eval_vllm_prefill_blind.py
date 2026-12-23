@@ -833,14 +833,15 @@ def run_holdout_replay_gate(
         "elapsed_s": elapsed_s,
     }
 
-    # Large-sample tight DSpark Spec-KV check (much lower binomial variance than core's 160 drafts!)
+    # Large-sample tight DSpark Spec-KV check anchored on its OWN holdout distribution (`holdout_dspark_ref.json`),
+    # avoiding cross-dataset bias between core (`max_tokens=2`) and holdout (`max_tokens=10` multi-turn replay)!
     dspark_holdout: dict[str, Any] = {"ok": True, "skipped": True}
     if has_spec_cfg:
         dspark_holdout = evaluate_spec_kv_counters(
             spec_before,
             spec_after,
             ref_path=dspark_ref_path,
-            allow_anchor=False,
+            allow_anchor=True,
             min_abs_acc_len=float(holdout_cfg.get("dspark_min_abs_acc_len", 2.45)),
             max_acc_len_drop=float(holdout_cfg.get("dspark_max_acc_len_drop", 0.14)),
             max_rel_drop=float(holdout_cfg.get("dspark_max_rel_drop", 0.05)),
@@ -1360,9 +1361,9 @@ def main() -> int:
                 else (cand_art_dir / "holdout_ref.json")
             )
             dspark_ref_h = (
-                (exp_dir / "artifacts" / "dspark_spec_ref.json")
+                (exp_dir / "artifacts" / "holdout_dspark_ref.json")
                 if exp_dir is not None
-                else (cand_art_dir / "dspark_spec_ref.json")
+                else (cand_art_dir / "holdout_dspark_ref.json")
             )
             with _exclusive_timing_lock():
                 holdout_gate = run_holdout_replay_gate(
