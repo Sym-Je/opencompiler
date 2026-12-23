@@ -594,8 +594,11 @@ def main() -> int:
         length_jitter = int(launch_cfg.get("prefill_length_jitter", a.length_jitter))
         eval_plan = build_blind_eval_plan(regimes, length_jitter=length_jitter)
 
-        # 3. Execute 4-Regime Blind Prefill Matrix (R1-R4)
+        # 3. Execute 4-Regime Blind Prefill Matrix (R1-R4) with OpenCompiler CV-gate & single clean retry on jitter spike
         eff_reps = 1 if a.quick_smoke else (int(launch_cfg.get("prefill_reps", 2 if is_fast_pool else a.reps)))
+        max_cv_pct = float(launch_cfg.get("max_cv_pct", 5.0 if is_fast_pool else 2.5))
+        if rpc_url:
+            _post_worker_rpc(rpc_url, {"action": "timing_reset"})
         matrix_res = evaluate_blind_prefill_matrix(
             inf_url,
             slicer=slicer,
@@ -603,6 +606,32 @@ def main() -> int:
             reps=eff_reps,
             jitter_enabled=(length_jitter > 0),
         )
+        retried_for_cv = False
+        if (
+            matrix_res.get("ok")
+            and not a.quick_smoke
+            and eff_reps >= 2
+            and float(matrix_res.get("geomean_cv_pct") or 0.0) > max_cv_pct
+        ):
+            retried_for_cv = True
+            if rpc_url:
+                _post_worker_rpc(rpc_url, {"action": "timing_reset"})
+            matrix_res = evaluate_blind_prefill_matrix(
+                inf_url,
+                slicer=slicer,
+                eval_plan=eval_plan,
+                reps=eff_reps,
+                jitter_enabled=(length_jitter > 0),
+            )
+        cv_gate_ok = bool(
+            a.quick_smoke or eff_reps < 2 or float(matrix_res.get("geomean_cv_pct") or 0.0) <= max_cv_pct
+        )
+        matrix_res["max_cv_pct"] = max_cv_pct
+        matrix_res["cv_gate_ok"] = cv_gate_ok
+        matrix_res["retried_for_cv"] = retried_for_cv
+        gpu_timing_snap = _post_worker_rpc(rpc_url, {"action": "timing_snapshot"}) if rpc_url else {}
+        if gpu_timing_snap.get("ok"):
+            matrix_res["gpu_timing_snapshot"] = gpu_timing_snap.get("replay_timing") or gpu_timing_snap.get("timing") or {}
 
         # Verify R4 genuinely hit >=85% prefix cache on Slow pool whenever /metrics reports counters
         r4_hit_ok = True
@@ -624,12 +653,25 @@ def main() -> int:
             acc_gate.get("ok", False)
             and long_ctx_kv_gate.get("ok", False)
             and matrix_res.get("ok", False)
+            and cv_gate_ok
             and r4_hit_ok
             and primary_metric_ms is not None
         )
+        fail_reasons: list[str] = []
+        if not acc_gate.get("ok", False):
+            fail_reasons.append("golden_sequence_accuracy_failed")
+        if not long_ctx_kv_gate.get("ok", False):
+            fail_reasons.append(str(long_ctx_kv_gate.get("reason") or "long_ctx_kv_fidelity_failed"))
+        if not matrix_res.get("ok", False):
+            fail_reasons.append("blind_prefill_matrix_failed")
+        if not cv_gate_ok:
+            fail_reasons.append(f"noisy_measurement_cv={matrix_res.get('geomean_cv_pct')}% > {max_cv_pct}%")
+        if not r4_hit_ok:
+            fail_reasons.append("r4_prefix_cache_hit_below_85pct")
 
         payload_out = {
             "ok": overall_ok,
+            "failure_reason": "; ".join(fail_reasons),
             "engine": "vllm",
             "pool": eval_pool,
             "mode": launch_cfg.get("mode", "colocated"),
