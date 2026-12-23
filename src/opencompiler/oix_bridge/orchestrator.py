@@ -21,34 +21,6 @@ from ..engine.artifacts import atomic_json
 from ..harness.agy_session import AgyWorkerSession, DEFAULT_MODEL
 
 
-LANE_FOCUS_MAP: dict[str, str] = {
-    "lane-0": (
-        "**Primary Attack Focus (MLA Sparse Attention & Indexer & 48K Long-KV Prefill)**: "
-        "Target `vllm/models/deepseek_v41/nvidia/flashinfer_sparse.py`, `sparse_mla_shard_q`, "
-        "`indexer_sparse_logits`, MXFP4 indexer quant/dequant, FlashMLA prefill workspace/tiling, "
-        "and R4 (`48K` cached prefix + `3.1K` suffix) KV-append / attention launch overhead."
-    ),
-    "lane-1": (
-        "**Primary Attack Focus (MoE All2All & FP4/MXFP8 GEMM & Shared-Expert Overlap)**: "
-        "Target `flashinfer_nvlink_one_sided` EP2 dispatch/combine, `trtllm_fp4_block_scale_moe` / "
-        "MXFP8 GEMM selection, MoE router/topk/permute/unpermute glue kernels, and overlapping "
-        "shared-expert compute with NVLink All2All across R2 (`B4 × 3.5K`) and R3 (`B8 × 4.8K`)."
-    ),
-    "lane-2": (
-        "**Primary Attack Focus (Engram CPU-Offload Overlap & Norm/RoPE/Quant Fusion & Graph Glue)**: "
-        "Target `vllm/models/deepseek_v41/` Engram layers `[1, 14]` CPU-offload H2D async prefetch/overlap, "
-        "`norm_quant` / `act_quant` / residual-add / RoPE / mHC custom fusions, and eliminating "
-        "unnecessary host-sync or eager Python glue in `FULL_AND_PIECEWISE` execution on R1/R2."
-    ),
-    "lane-3": (
-        "**Primary Attack Focus (DSpark Prefill Cost & Chunked-Prefill / APC / Model-Runner Overhead)**: "
-        "Target DSpark (`γ=5`) Prefill Context-KV compute/fusion overhead (preserving 100% Spec-KV integrity under `max_tokens=2`), "
-        "prefix-cache block-table / slot-mapping host prep on R4 (`48K` APC hit), V1 `GPUModelRunner` "
-        "input-prep / chunked-prefill scheduling overhead, and safe `launch_args` / `kernel_config` co-design."
-    ),
-}
-
-
 def build_oix_lane_prompt(
     *,
     worker_id: str,
@@ -57,82 +29,64 @@ def build_oix_lane_prompt(
     exp_dir: Path,
     oix_root: Path,
     engine_python: str,
-    model_name: str,
-    hardware_desc: str,
-    budget_minutes: int,
-    bench_gpu_id: int | None,
-    playbook_path: Path | None,
+    model_name: str = "target inference engine",
+    hardware_desc: str = "GPU rig",
+    budget_minutes: int = 600,
+    bench_gpu_id: int | None = None,
+    playbook_path: Path | None = None,
+    exp_name: str | None = None,
+    hard_invariants: list[str] | None = None,
 ) -> str:
+    """Build a concise, 100% model-agnostic prompt following the minimal-orchestration / strong-evaluator principle."""
+    eff_exp_name = str(exp_name or exp_dir.name)
+    champion_ref = f"refs/oix/{eff_exp_name}/champion"
     bench_note = (
-        f"You have dedicated spare GPU `CUDA_VISIBLE_DEVICES={bench_gpu_id}` for 1-3s isolated kernel micro-benchmarks "
-        f"(`CUDA_VISIBLE_DEVICES={bench_gpu_id} {engine_python} {oix_root}/scripts/oix-bench-kernel --script <bench.py>`) "
-        "without ever contending with the `oix-worker` E2E serving GPUs."
+        f"Spare micro-bench GPU `CUDA_VISIBLE_DEVICES={bench_gpu_id}` available via "
+        f"`{engine_python} {oix_root}/scripts/oix-bench-kernel --script <bench.py>`."
         if bench_gpu_id is not None
-        else (
-            "You run on the shared CPU host (no local GPU). Validate Python syntax locally with "
-            "`python3 -m py_compile <modified_files>` before committing, then submit directly to the "
-            "remote 4xB300 Dual-Pool GPU workers via `oix-submit`."
-        )
-    )
-    lane_focus = LANE_FOCUS_MAP.get(
-        lane_name,
-        "**Primary Attack Focus**: Attack the highest-impact Prefill bottleneck across R1-R4.",
+        else "Run `python3 -m py_compile <modified_files>` locally before submitting to the remote GPU workers."
     )
     pb_line = (
-        f"- Domain playbook: `{playbook_path}` (read once for B300 / DeepSeek-V4.1-Flash / vLLM-MaaS reference).\n"
+        f"- Optional domain reference: `{playbook_path}`.\n"
         if playbook_path is not None and playbook_path.is_file()
         else ""
     )
-    return f"""You are `{worker_id}` owning isolated git worktree `{lane_name}` (`{lane_dir}`) in a {budget_minutes}-minute continual inference compilation campaign optimizing **{model_name}** on **{hardware_desc}** using **OpenInferX** (`{oix_root}`).
+    inv_lines = ""
+    if hard_invariants:
+        inv_lines = "\n## Experiment Invariants (From `exp_config.json` — NEVER Violate)\n" + "\n".join(
+            f"- {line}" for line in hard_invariants if str(line).strip()
+        ) + "\n"
 
-{lane_focus}
-(You are encouraged to focus here first to avoid duplicating sibling lanes, while freely merging Champion wins and exploring any high-leverage bottleneck you uncover.)
+    return f"""You are `{worker_id}` owning isolated git worktree `{lane_name}` (`{lane_dir}`) in a {budget_minutes}-minute continual inference compilation campaign optimizing **{model_name}** on **{hardware_desc}** via **OpenInferX** (`{oix_root}`).
 
-## Workspace & Execution Contract
-- Your isolated `vllm-maas` worktree (edit & commit here ONLY): `{lane_dir}`
-- Shared experiment directory: `{exp_dir}`
-  - Objective hardware/model/codebase radar: `{exp_dir}/artifacts/baseline_radar.json`
-  - Shared peer findings board (read tail 30 first; append concise JSONL findings): `{exp_dir}/ledger/board.jsonl`
-  - Champion & lineage ledger: `{exp_dir}/ledger/lineage.jsonl`
-  - Shared evaluation queue receipts (drained in parallel by 2× symmetric 2xB300 Production DEP2+DSpark workers; any verified winner promotes directly to `refs/oix/<exp>/champion`!): `{exp_dir}/eval_queue/done/<cand_id>.json`
-{pb_line}- Local host environment: {bench_note}
+## Workspace
+- Your isolated worktree (edit here ONLY): `{lane_dir}`
+- Experiment dir: `{exp_dir}`
+  - Current Champion git ref: `{champion_ref}`
+  - Shared peer board (read tail 25 first; append 3-line findings): `{exp_dir}/ledger/board.jsonl`
+  - Lineage ledger & receipts: `{exp_dir}/ledger/lineage.jsonl`, `{exp_dir}/eval_queue/done/<cand_id>.json`
+  - Baseline radar: `{exp_dir}/artifacts/baseline_radar.json`
+{pb_line}- Local host: {bench_note}
 
-## High-Throughput 2-Mode Optimization Loop (DEFAULT: 25s In-Process `hot_patch`!)
-1. **Orient first**: Read `{exp_dir}/ledger/board.jsonl` (tail 30), `{exp_dir}/ledger/lineage.jsonl` (tail 20), and `{exp_dir}/artifacts/baseline_radar.json`. Check the current Champion commit SHA (`git -C {lane_dir} rev-parse refs/oix/dsv41-vllm-dep2-prefill-dual/champion 2>/dev/null || git -C {lane_dir} rev-parse HEAD`). Whenever a sibling lane promotes a new Champion, rebase/merge it into `{lane_dir}` so wins compound!
-2. **MODE A — DEFAULT FAST PATH: In-Process `hot_patch` (~25–35s, ZERO vLLM reboot, same-process paired speedup!)**:
-   - **ALWAYS prefer `hot_patch` first** for operator, forward-pass, fusion, attention/indexer/MoE/Engram/DSpark Python/Triton/CUDA (`ctx.compile_cuda`) optimizations! `eval_queue` prioritizes `hot_patch` jobs ahead of cold restarts so the resident 40L vLLM server stays hot and evaluates 10–20× faster!
-   - Create a tiny patch bundle directory inside `{exp_dir}/artifacts/bundles/{lane_name}-<id>/` containing:
-     - `manifest.json`: `{{"entrypoint": "forward.py", "recapture_graphs": false}}` (set `"recapture_graphs": false` for eager/Prefill-only paths outside CUDA graphs → `0.1s` swap & ~25s total; set `"recapture_graphs": true` if patching a `CUSTOM_OP_TRAMPOLINE_REGISTRY` op captured inside `FULL_AND_PIECEWISE` CUDA graphs → ~55s swap).
-     - `forward.py`: defines `def build(ctx):` using transactional hooks (`ctx.replace_at_commit(obj, "method", new_fn)`, `ctx.replace_dict_item(d, k, v)`, `ctx.replace_custom_op("vllm::<op>", new_fn)`, `ctx.compile_cuda(...)`) — automatically rolled back to `CanonicalBaseline` after eval!
-   - **IMPORTANT for 0-reboot resident reuse**: Before submitting a Mode A `hot_patch`, ensure `{lane_dir}` is clean and its `HEAD` matches the current Champion (`git -C {lane_dir} reset --hard refs/oix/dsv41-vllm-dep2-prefill-dual/champion 2>/dev/null || true`) so ALL 4 lanes hit the exact same warm resident vLLM process (~25–35s turnaround)!
-   - Submit WITHOUT cold-restarting vLLM:
+## Core Optimization Rules (Minimal, General, High-Throughput)
+1. **Objective**: Minimize `receipt.primary_metric_ms` strictly while passing ALL built-in accuracy, fidelity, and noise gates in the evaluator (`receipt.ok == true`). Never bypass or weaken any check.
+2. **Free Exploration & Ensemble**: Inspect the engine source directly, profile to locate the largest real bottleneck, and compete freely or **combine (ensemble)** verified orthogonal wins posted by sibling workers on `board.jsonl`.
+3. **Default Fast Lane — ~20s In-Process `hot_patch` (Hot Pool)**:
+   - Keep `{lane_dir}` clean and synced to `{champion_ref}` (`git -C {lane_dir} reset --hard {champion_ref} 2>/dev/null || true`) so your `hot_patch` hits the warm resident Hot Pool with **0 reboot (~20–30s)**.
+   - Put a tiny bundle in `{exp_dir}/artifacts/bundles/{lane_name}-<id>/` (`manifest.json` with `{{"entrypoint": "forward.py", "recapture_graphs": false}}` — set `true` only when patching ops inside captured CUDA graphs — plus `forward.py` defining `def build(ctx):` with `ctx.replace_at_commit` / `ctx.replace_dict_item` / `ctx.replace_custom_op` / `ctx.compile_cuda`).
+   - Submit:
      ```bash
      PYTHONPATH={oix_root}/src python3 {oix_root}/scripts/oix-submit \\
-       --exp-dir {exp_dir} \\
-       --lane {lane_name} \\
-       --cand-id {lane_name}-hp-<short-id> \\
-       --patch-bundle-dir {exp_dir}/artifacts/bundles/{lane_name}-<short-id> \\
-       --hypothesis "<one-sentence physical hypothesis>"
+       --exp-dir {exp_dir} --lane {lane_name} --cand-id {lane_name}-hp-<id> \\
+       --patch-bundle-dir {exp_dir}/artifacts/bundles/{lane_name}-<id> \\
+       --hypothesis "<concise physical hypothesis>"
      ```
-   - Inspect `{exp_dir}/eval_queue/done/<cand_id>.json`: check `receipt.ok`, `receipt.status` (`hot_patch_win_ready_to_commit` when beating Champion!), `receipt.primary_metric_ms`, `metrics.hot_patch.paired_same_process_speedup`, `accuracy.long_ctx_kv_fidelity`, and `accuracy.dspark_spec_fidelity` (`acc_len`, `pos0`).
-3. **MODE B — Cold-Restart Git Commit Promotion (~8 min, ONLY for landing verified `hot_patch` wins or non-hot-patchable scheduler/startup edits)**:
-   - Once you have 1+ verified `hot_patch` wins (`status=hot_patch_win_ready_to_commit` or `paired_same_process_speedup >= 1.015`, or need to edit vLLM startup/scheduler/CUDA-graph-init code that cannot be hot-patched), write the clean, minimal, PR-ready change into `{lane_dir}`, run `python3 -m py_compile <changed.py>`, `git commit -am "<concise message>"`, and submit WITHOUT `--patch-bundle-dir` to promote `refs/oix/<exp>/champion`:
-     ```bash
-     PYTHONPATH={oix_root}/src python3 {oix_root}/scripts/oix-submit \\
-       --exp-dir {exp_dir} \\
-       --lane {lane_name} \\
-       --cand-id {lane_name}-<short-id> \\
-       --hypothesis "<one-sentence physical hypothesis>"
-     ```
-   - If a commit regresses or fails, revert (`git reset --hard <prev_sha>`) before iterating — never stack broken commits!
-4. **Share knowledge**: Append one concise JSONL finding (hypothesis, exact R1-R4 TTFT numbers, speedup / paired speedup, `acc_len`, promoted/rejected reason, next bottleneck) to `{exp_dir}/ledger/board.jsonl` so sibling lanes compound your wins and avoid dead ends.
-
-## Hard Invariants (NEVER Violate)
-- **Strict PD Main-KV & Spec-KV Integrity**: NEVER alter KV cache layout/page size/quant format, NEVER skip attention/MoE/indexer work, and NEVER skip/corrupt DSpark Context KV precomputation! Benchmark requests run `max_tokens=2` (scoring pure streaming TTFT while verifying token #2 with DSpark) so both Main-KV (`18K` Cold + `48K` Cached Teacher-Forcing NLL `delta <= 0.15`) and Spec-KV (piggybacked Prometheus `mean_acc_len >= 2.30` & `<= 5%` drop, `pos0` drop `<= 0.06`) are enforced fail-closed on every run.
-- **Production MaaS Generalization (NO Exact-M Overfitting)**: Scoring uses the hidden 4-regime MaaS blind Prefill matrix (`R1 B2 <=2K`, `R2 B4 2K-5K`, `R3 B8 5K-10K chunk boundary`, `R4 B2 48K cached KV + 3.1K suffix`) with per-eval `±63` token jitter and per-rep `+0/+3/+7/+11` prime offsets + fail-closed CV noise gate (`<=4.5%`, top-1 trimmed over 4 reps). Exact-`M` lazy CUDA-graph caches get **0% hit rate** — optimize genuine dynamic-`M` compute, communication, memory traffic, and launch overhead across ALL 4 regimes!
-- **Live MaaS P0-1 Guard**: NEVER enable `--enable-ep-weight-filter` on DSpark models (silently skips 87.5% of draft experts).
-- **No AOT package builds**: Never run `pip install` / `cmake` / `ninja` full builds; use Python/Triton or `openinferx.accel.compile_cache.compile_cuda_cas` for instant C-ABI CUDA kernels.
-"""
+   - Judge real wins by `receipt.ok == true` AND `metrics.hot_patch.paired_same_process_speedup >= 1.015`.
+4. **Low-Frequency Clean Promotion — Git Commit (Promote Pool)**:
+   - Only submit a cold-restart git commit (WITHOUT `--patch-bundle-dir`) when landing a verified large win (or bundling 2+ orthogonal verified `hot_patch` wins from `board.jsonl` into one clean Grand Champion commit) or when editing non-hot-patchable startup/scheduler/graph-init code.
+   - Commit cleanly in `{lane_dir}` and run `oix-submit --exp-dir {exp_dir} --lane {lane_name} --cand-id {lane_name}-<id> --hypothesis "..."` to advance `{champion_ref}`. Revert broken commits before continuing.
+5. **High-Frequency Sharing**: After every evaluated candidate, append a concise finding (hypothesis, exact metric + paired speedup, modified files/bundle path, pass/fail reason, next bottleneck) to `{exp_dir}/ledger/board.jsonl`.
+{inv_lines}"""
 
 
 def _read_single_pool_progress(qdir: Path) -> dict[str, Any]:
@@ -235,6 +189,11 @@ def run_oix_campaign(
         atomic_json(exp_dir / "oix_campaign_summary.json", summary)
         return summary
 
+    exp_name = str(exp_cfg.get("exp_name") or exp_dir.name)
+    champion_ref = f"refs/oix/{exp_name}/champion"
+    eff_model_name = str(exp_cfg.get("model_name") or model_name or exp_name)
+    eff_hw_desc = str(exp_cfg.get("hardware_desc") or hardware_desc or "GPU cluster")
+    hard_invariants = [str(x) for x in (exp_cfg.get("hard_invariants") or []) if str(x).strip()]
     pb_raw = exp_cfg.get("playbook_path")
     playbook_path = Path(pb_raw) if pb_raw and Path(pb_raw).is_file() else None
     status_lock = threading.Lock()
@@ -287,11 +246,13 @@ def run_oix_campaign(
             exp_dir=exp_dir,
             oix_root=oix_root,
             engine_python=engine_python,
-            model_name=model_name,
-            hardware_desc=hardware_desc,
+            model_name=eff_model_name,
+            hardware_desc=eff_hw_desc,
             budget_minutes=budget_minutes,
             bench_gpu_id=bench_gpu,
             playbook_path=playbook_path,
+            exp_name=exp_name,
+            hard_invariants=hard_invariants,
         )
         rounds: list[dict[str, Any]] = []
         rounds_in_conv = 0
@@ -309,17 +270,16 @@ def run_oix_campaign(
                     turn_prompt = (
                         base_prompt
                         + f"\n\nSession refresh (~{rem_min} min remaining): inspect `ledger/board.jsonl` "
-                        "and `ledger/lineage.jsonl`, sync onto the current Champion if newer, and attack the "
-                        "next highest-impact Prefill bottleneck across R1-R4."
+                        f"and `ledger/lineage.jsonl`, sync onto `{champion_ref}` if newer, and attack the "
+                        "next highest-impact bottleneck."
                     )
                 else:
                     turn_prompt = (
-                        "Continue optimizing: inspect your latest `eval_queue/done/` receipt plus `ledger/board.jsonl` "
-                        "and `ledger/lineage.jsonl`, sync onto any newer Champion (`git reset --hard refs/oix/dsv41-vllm-dep2-prefill-dual/champion`), "
-                        "and iterate on the next highest-impact Prefill bottleneck across R1-R4. "
-                        "DEFAULT to MODE A (`--patch-bundle-dir` in-process `hot_patch`, ~25-35s, zero reboot) for fast exploration; "
-                        "only use MODE B (clean git commit without `--patch-bundle-dir`) when landing a verified `hot_patch` win "
-                        "(`hot_patch_win_ready_to_commit`) into `refs/oix/.../champion` or editing non-hot-patchable startup/scheduler code."
+                        f"Continue optimizing: inspect your latest `eval_queue/done/` receipt plus `ledger/board.jsonl` "
+                        f"and `ledger/lineage.jsonl`, sync onto `{champion_ref}` if newer, and attack or ensemble "
+                        "the next highest-impact bottleneck. Default to ~20s `--patch-bundle-dir` `hot_patch` (Hot Pool); "
+                        f"submit a clean git commit (Promote Pool) only to land verified big wins into `{champion_ref}` "
+                        "or edit non-hot-patchable startup/scheduler code."
                     )
                 try:
                     res = session.run_round(turn_prompt, timeout_s=remaining)
@@ -382,8 +342,8 @@ def main() -> int:
     ap.add_argument("--exp-dir", required=True)
     ap.add_argument("--oix-root", default="/gpfs/users/jixinpeng/OpenInferX")
     ap.add_argument("--engine-python", default="/opt/vllm-venv/bin/python3")
-    ap.add_argument("--model-name", default="DeepSeek-V4.1-Flash-1214 (vLLM DEP2 + DSpark Prefill)")
-    ap.add_argument("--hardware-desc", default="4xB300 (GPU 0,1 DEP2 Prefill + GPU 2,3 isolated kernel bench)")
+    ap.add_argument("--model-name", default="")
+    ap.add_argument("--hardware-desc", default="")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--budget-minutes", type=int, default=720)
     ap.add_argument("--model", default=DEFAULT_MODEL)

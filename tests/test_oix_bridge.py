@@ -133,16 +133,23 @@ class TestOixBridge(unittest.TestCase):
                 exp_dir=exp_dir,
                 oix_root=Path("/gpfs/users/jixinpeng/OpenInferX"),
                 engine_python="/opt/vllm-venv/bin/python3",
-                model_name="DeepSeek-V4.1-Flash-1214",
-                hardware_desc="4xB300",
+                model_name="GenericModel-X",
+                hardware_desc="4xGPU",
                 budget_minutes=720,
                 bench_gpu_id=2,
                 playbook_path=None,
+                exp_name="generic-exp",
+                hard_invariants=["Never enable --enable-ep-weight-filter"],
             )
             self.assertIn("CUDA_VISIBLE_DEVICES=2", prompt)
             self.assertIn("oix-submit", prompt)
             self.assertIn("eval_queue/done", prompt)
+            self.assertIn("refs/oix/generic-exp/champion", prompt)
             self.assertIn("--enable-ep-weight-filter", prompt)
+            # Framework prompt itself must be 100% model-agnostic (zero hardcoded DeepSeek/Engram/DSpark!)
+            self.assertNotIn("deepseek_v41", prompt)
+            self.assertNotIn("Engram", prompt)
+            self.assertNotIn("DSpark", prompt)
 
     def test_long_ctx_kv_fidelity_gate_anchor_pass_and_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -348,7 +355,7 @@ class TestOixBridge(unittest.TestCase):
             self.assertTrue(out2["cluster_needs_restart"])
             self.assertIn("hot_patch_rollback_failed", out2["failure_reason"])
 
-            # Verify lane-3 prompt uses --patch-bundle-dir and no longer mentions max_tokens=1 shortcut
+            # Verify model-agnostic prompt uses --patch-bundle-dir, dynamic champion ref, and no hardcoded model shortcuts
             p3 = build_oix_lane_prompt(
                 worker_id="neon-lane-3",
                 lane_name="lane-3",
@@ -356,15 +363,17 @@ class TestOixBridge(unittest.TestCase):
                 exp_dir=exp_dir,
                 oix_root=Path("/gpfs/users/jixinpeng/OpenInferX"),
                 engine_python="/opt/vllm-venv/bin/python3",
-                model_name="DeepSeek-V4.1-Flash-1214",
+                model_name="AnyModel",
                 hardware_desc="4xB300",
                 budget_minutes=600,
                 bench_gpu_id=None,
                 playbook_path=None,
+                exp_name="any-exp",
             )
             self.assertIn("--patch-bundle-dir", p3)
-            self.assertIn("<=4.5%", p3)
+            self.assertIn("refs/oix/any-exp/champion", p3)
             self.assertNotIn("max_tokens=1", p3)
+            self.assertNotIn("deepseek_v41", p3)
 
 
 if __name__ == "__main__":

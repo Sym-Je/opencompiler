@@ -138,6 +138,8 @@ def _spawn_pool_worker(
     port_offset: int,
     escalate_to_pool: str | None,
     escalate_min_speedup: float,
+    allowed_modes: str | None = None,
+    commit_cooldown_min: float = 0.0,
     log_file: Path,
 ) -> subprocess.Popen:
     env = dict(os.environ)
@@ -162,6 +164,10 @@ def _spawn_pool_worker(
     ]
     if queue_pool:
         cmd.extend(["--queue-pool", queue_pool])
+    if allowed_modes:
+        cmd.extend(["--allowed-modes", allowed_modes])
+    if commit_cooldown_min and float(commit_cooldown_min) > 0:
+        cmd.extend(["--commit-cooldown-min", str(commit_cooldown_min)])
     if vmm_sock is not None:
         cmd.extend(["--vmm-socket", str(vmm_sock)])
     if escalate_to_pool:
@@ -171,11 +177,12 @@ def _spawn_pool_worker(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Launch OpenInferX 4xB300 Workers (Symmetric 2x Prod or Fast+Slow Dual-Pool)")
+    ap = argparse.ArgumentParser(description="Launch OpenInferX GPU Node Workers (Hot+Promote 2-Lane, Symmetric, or Single-Pool)")
     ap.add_argument("--exp-dir", type=Path, required=True)
     ap.add_argument("--oix-root", type=Path, default=Path("/gpfs/users/jixinpeng/OpenInferX"))
     ap.add_argument("--python-bin", default="/opt/vllm-venv/bin/python3")
-    ap.add_argument("--mode", choices=("symmetric", "dual-pool"), default="dual-pool")
+    ap.add_argument("--mode", choices=("hot-promote", "symmetric", "single-pool", "dual-pool"), default="hot-promote")
+    ap.add_argument("--commit-cooldown-min", type=float, default=0.0, help="Cooldown minutes between cold commits in single-pool mode")
     ap.add_argument("--slow-gpus", default="0,1")
     ap.add_argument("--fast-gpus", default="2,3")
     ap.add_argument("--slow-numa", type=int, default=0)
@@ -221,7 +228,24 @@ def main() -> int:
             a.fast_vmm_sock.unlink(missing_ok=True)
             print("[oix-dual-pool] VMM disabled (--no-vmm); workers will load directly from local NVMe with full HBM", flush=True)
 
-        if a.mode == "symmetric":
+        w0_modes: str | None = None
+        w1_modes: str | None = None
+        w0_cd: float = 0.0
+        spawn_w1 = True
+        if a.mode == "hot-promote":
+            w0_pool, w1_pool = "prod0", "prod1"
+            w0_q, w1_q = "default", "default"
+            w0_modes, w1_modes = "commit,hot_patch", "hot_patch"
+            w1_esc = None
+            print(f"[oix-dual-pool] HOT+PROMOTE mode: prod0 PROMOTE (GPUs={a.slow_gpus}, NUMA={a.slow_numa}, port+0, modes={w0_modes}) + prod1 HOT (GPUs={a.fast_gpus}, NUMA={a.fast_numa}, port+200, modes={w1_modes}) -> shared eval_queue/", flush=True)
+        elif a.mode == "single-pool":
+            w0_pool, w1_pool = "prod0", "prod1"
+            w0_q, w1_q = "default", None
+            w0_cd = float(a.commit_cooldown_min)
+            w1_esc = None
+            spawn_w1 = False
+            print(f"[oix-dual-pool] SINGLE-POOL mode: prod0 (GPUs={a.slow_gpus}, NUMA={a.slow_numa}, port+0, commit_cooldown={w0_cd}m) -> eval_queue/", flush=True)
+        elif a.mode == "symmetric":
             w0_pool, w1_pool = "prod0", "prod1"
             w0_q, w1_q = "default", "default"
             w1_esc = None
@@ -243,21 +267,25 @@ def main() -> int:
             port_offset=0,
             escalate_to_pool=None,
             escalate_min_speedup=a.escalate_min_speedup,
+            allowed_modes=w0_modes,
+            commit_cooldown_min=w0_cd,
             log_file=log_dir / f"worker_{w0_pool}.log",
         )
-        procs["worker_1"] = _spawn_pool_worker(
-            oix_root=oix_root,
-            exp_dir=exp_dir,
-            python_bin=a.python_bin,
-            pool=w1_pool,
-            queue_pool=w1_q,
-            numa_node=a.fast_numa,
-            vmm_sock=fast_vmm_sock,
-            port_offset=200,
-            escalate_to_pool=w1_esc,
-            escalate_min_speedup=a.escalate_min_speedup,
-            log_file=log_dir / f"worker_{w1_pool}.log",
-        )
+        if spawn_w1:
+            procs["worker_1"] = _spawn_pool_worker(
+                oix_root=oix_root,
+                exp_dir=exp_dir,
+                python_bin=a.python_bin,
+                pool=w1_pool,
+                queue_pool=w1_q,
+                numa_node=a.fast_numa,
+                vmm_sock=fast_vmm_sock,
+                port_offset=200,
+                escalate_to_pool=w1_esc,
+                escalate_min_speedup=a.escalate_min_speedup,
+                allowed_modes=w1_modes,
+                log_file=log_dir / f"worker_{w1_pool}.log",
+            )
 
         while not stop:
             for name, p in list(procs.items()):
@@ -272,14 +300,18 @@ def main() -> int:
                             oix_root=oix_root, exp_dir=exp_dir, python_bin=a.python_bin,
                             pool=w0_pool, queue_pool=w0_q, numa_node=a.slow_numa,
                             vmm_sock=slow_vmm_sock, port_offset=0, escalate_to_pool=None,
-                            escalate_min_speedup=a.escalate_min_speedup, log_file=log_dir / f"worker_{w0_pool}.log",
+                            escalate_min_speedup=a.escalate_min_speedup,
+                            allowed_modes=w0_modes, commit_cooldown_min=w0_cd,
+                            log_file=log_dir / f"worker_{w0_pool}.log",
                         )
                     elif name == "worker_1":
                         procs[name] = _spawn_pool_worker(
                             oix_root=oix_root, exp_dir=exp_dir, python_bin=a.python_bin,
                             pool=w1_pool, queue_pool=w1_q, numa_node=a.fast_numa,
                             vmm_sock=fast_vmm_sock, port_offset=200, escalate_to_pool=w1_esc,
-                            escalate_min_speedup=a.escalate_min_speedup, log_file=log_dir / f"worker_{w1_pool}.log",
+                            escalate_min_speedup=a.escalate_min_speedup,
+                            allowed_modes=w1_modes,
+                            log_file=log_dir / f"worker_{w1_pool}.log",
                         )
                     elif name == "vmm_slow":
                         procs[name] = _spawn_vmm(oix_root, a.python_bin, a.slow_vmm_sock, a.slow_numa, log_dir / "vmm_slow.log")
