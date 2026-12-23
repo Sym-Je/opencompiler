@@ -64,15 +64,18 @@ def build_oix_lane_prompt(
 3. **Edit & commit cleanly inside `{lane_dir}`**:
    - You own full-stack freedom inside `{lane_dir}`: custom kernels, `torch.compile` / `custom_op` fusions, `inductor_radar` glue-kernel elimination, NVLink EP2/DP2 All2All/AllReduce fusion, mHC / norm / quant / MoE / Attention / Engram overlap, scheduler / launch-gap elimination, and clean `launch_args` tuning.
    - Keep commits clean and PR-ready for upstream `vllm-maas`! Always `git status` and `git commit -am "<concise message>"` inside `{lane_dir}` before submitting (`oix-submit` rejects dirty worktrees).
-4. **Submit to GPU queue (`oix-vmm` 15-30s warm restart OR 5-8s `hot_patch`)**:
+4. **Submit to Dual-Pool GPU queues (`--pool fast` for rapid screening, `--pool slow` for 40L Production MaaS promotion)**:
+   - **Fast Pool (`--pool fast`, GPU 2,3 / NUMA-1, 9L Fast Tier, ~15-30s)**: Default path for intra-layer kernels, `custom_op` fusions, `inductor_radar` glue elimination, NVLink EP2/DP2 collectives, and mHC/norm/quant/MoE/Attention optimizations. Winning Fast commits (`>=1.015x`) **auto-escalate** their exact git SHA to `slow` pool!
+   - **Slow Pool (`--pool slow`, GPU 0,1 / NUMA-0, Full 40L DEP2 + DSpark + 48K Long-KV Verify)**: Use directly for whole-model / DSpark (layers 37..39) / KV-capacity edits, or to verify final combined wins. Only `slow` pool promotes `refs/oix/<exp>/champion`!
    ```bash
    {oix_root}/scripts/oix-submit \\
      --exp-dir {exp_dir} \\
      --lane {lane_name} \\
+     --pool fast \\
      --cand-id {lane_name}-<short-id> \\
      --hypothesis "<one-sentence physical hypothesis>"
    ```
-   Wait for `{exp_dir}/eval_queue/done/<cand_id>.json`, inspect `primary_metric_ms`, per-regime R1-R4 latencies (`B2_R0`, `B4_R1`, `B8_R2`, `B2_P48K_R3`), `accuracy`, `inductor_radar`, and `oix-diff-profile` (`{oix_root}/scripts/oix-diff-profile --exp-dir {exp_dir} --ref <prev> --cand <cand_id>`).
+   Wait for `{exp_dir}/eval_queue_fast/done/<cand_id>.json` (or `eval_queue_slow/done/`), inspect `primary_metric_ms`, per-regime R1-R4 latencies (`B2_R0`, `B4_R1`, `B8_R2`, `B2_P48K_R3`), `accuracy.long_ctx_kv_fidelity`, `inductor_radar`, and `oix-diff-profile` (`{oix_root}/scripts/oix-diff-profile --exp-dir {exp_dir} --ref <prev> --cand <cand_id>`).
 5. **Share knowledge**: Append one concise JSONL finding (hypothesis, exact R1-R4 numbers, promoted/rejected reason, next bottleneck) to `{exp_dir}/ledger/board.jsonl` so sibling lanes compound your wins and avoid dead ends.
 
 ## Hard Invariants (NEVER Violate)
@@ -83,10 +86,10 @@ def build_oix_lane_prompt(
 """
 
 
-def _read_oix_progress(exp_dir: Path) -> dict[str, Any]:
-    done_dir = exp_dir / "eval_queue" / "done"
-    pend_dir = exp_dir / "eval_queue" / "pending"
-    run_dir = exp_dir / "eval_queue" / "running"
+def _read_single_pool_progress(qdir: Path) -> dict[str, Any]:
+    done_dir = qdir / "done"
+    pend_dir = qdir / "pending"
+    run_dir = qdir / "running"
     evals = 0
     ok_count = 0
     promoted_count = 0
@@ -108,12 +111,6 @@ def _read_oix_progress(exp_dir: Path) -> dict[str, Any]:
                 if best_ms is None or float(pm) < best_ms:
                     best_ms = float(pm)
                     best_cand = str(rec.get("cand_id") or fp.stem)
-    bpath = exp_dir / "ledger" / "board.jsonl"
-    board_posts = (
-        sum(1 for ln in bpath.read_text(encoding="utf-8").splitlines() if ln.strip())
-        if bpath.is_file()
-        else 0
-    )
     return {
         "pending": len(list(pend_dir.glob("*.json"))) if pend_dir.is_dir() else 0,
         "running": len(list(run_dir.glob("*.json"))) if run_dir.is_dir() else 0,
@@ -122,6 +119,26 @@ def _read_oix_progress(exp_dir: Path) -> dict[str, Any]:
         "promoted": promoted_count,
         "best_primary_metric_ms": round(best_ms, 4) if best_ms is not None else None,
         "best_cand_id": best_cand,
+    }
+
+
+def _read_oix_progress(exp_dir: Path) -> dict[str, Any]:
+    pools_out: dict[str, Any] = {}
+    for pname, qname in (("fast", "eval_queue_fast"), ("slow", "eval_queue_slow"), ("default", "eval_queue")):
+        qdir = exp_dir / qname
+        if qdir.is_dir():
+            pools_out[pname] = _read_single_pool_progress(qdir)
+    bpath = exp_dir / "ledger" / "board.jsonl"
+    board_posts = (
+        sum(1 for ln in bpath.read_text(encoding="utf-8").splitlines() if ln.strip())
+        if bpath.is_file()
+        else 0
+    )
+    primary = pools_out.get("slow") or pools_out.get("default") or pools_out.get("fast") or {}
+    return {
+        "pools": pools_out,
+        "best_primary_metric_ms": primary.get("best_primary_metric_ms"),
+        "best_cand_id": primary.get("best_cand_id", "none"),
         "board_posts": board_posts,
     }
 

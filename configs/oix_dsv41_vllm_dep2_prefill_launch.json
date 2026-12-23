@@ -1,0 +1,46 @@
+{
+  "engine": "vllm",
+  "mode": "colocated",
+  "model_path": "/tmp/DeepSeek-V4.1-Flash-1214",
+  "gpu_ids": [0, 1],
+  "kernel_bench_gpu_ids": [2, 3],
+  "replicas": 1,
+  "tensor_parallel_size": 1,
+  "data_parallel_size": 2,
+  "enable_expert_parallel": true,
+  "enable_ep_weight_filter": false,
+  "all2all_backend": "flashinfer_nvlink_one_sided",
+  "attention_config": {
+    "backend": "FLASHINFER_MLA_SPARSE_DSV41",
+    "indexer_kv_dtype": "mxfp4",
+    "indexer_sparse_logits": true
+  },
+  "speculative_config": {
+    "method": "dspark",
+    "num_speculative_tokens": 5
+  },
+  "kernel_config": {
+    "enable_flashinfer_autotune": true
+  },
+  "engram_config": {
+    "cpu_offload": true,
+    "dp_shared_memory": true
+  },
+  "kv_cache_dtype": "fp8",
+  "gpu_memory_utilization": 0.90,
+  "max_num_seqs": 64,
+  "numa_bind": true,
+  "numa_bind_nodes": [0],
+  "env_overrides": {
+    "NCCL_CUMEM_ENABLE": "1"
+  },
+  "prefill_regimes": [
+    {"bs": 2, "tokens": 1291, "cached_prefix_tokens": 0},
+    {"bs": 4, "tokens": 3573, "cached_prefix_tokens": 0},
+    {"bs": 8, "tokens": 4877, "cached_prefix_tokens": 0},
+    {"bs": 2, "tokens": 3137, "cached_prefix_tokens": 49152}
+  ],
+  "prefill_length_jitter": 63,
+  "prefill_reps": 3,
+  "profile_bs": 4
+}

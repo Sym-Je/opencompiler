@@ -350,6 +350,86 @@ def evaluate_blind_prefill_matrix(
     }
 
 
+def verify_long_context_kv_fidelity(
+    inf_url: str,
+    *,
+    slicer: BlindPromptSlicer,
+    ref_path: Path,
+    cold_tokens: int = 18432,
+    cached_prefix_tokens: int = 49152,
+    suffix_tokens: int = 1024,
+    max_delta_nll: float = 0.15,
+    timeout_s: float = 180.0,
+) -> dict[str, Any]:
+    """Layer-2 Real-Workload KV & Long-Context Fidelity Gate (Slow Pool).
+
+    Exercises paths that short 50-token Golden prompts NEVER touch:
+      1. Cold >16K sequence (`cold_tokens=18432`) crossing chunked_prefill (8192) & candidate sparse-indexer (>16384);
+      2. Long cached prefix (`49152` tokens) + suffix reuse verifying APC/RadixCache, long-KV FlashMLA, SWA, Engram & DSpark.
+    Anchors untouched baseline logprob NLL on first run and fails closed if any candidate diverges.
+    """
+    cold_prompt = "[oix-kv-verify-cold-00] " + slicer.slice_text(0, target_tokens=cold_tokens, offset_tokens=128)
+    shared_pfx = "[oix-kv-verify-pfx-00] " + slicer.slice_text(1, target_tokens=cached_prefix_tokens, offset_tokens=256)
+    cached_prompt = shared_pfx + " [oix-kv-verify-suf-00] " + slicer.slice_text(2, target_tokens=suffix_tokens, offset_tokens=512)
+
+    # Pre-warm the 48K shared prefix so the cached probe genuinely exercises prefix-cache hit path
+    _fire_sync_batch(inf_url, [shared_pfx], max_tokens=1, timeout_s=timeout_s)
+
+    cold_tf = run_http_teacher_forcing_probe(inf_url, [cold_prompt], timeout_s=timeout_s)
+    cached_tf = run_http_teacher_forcing_probe(inf_url, [cached_prompt], timeout_s=timeout_s)
+
+    cold_nll = cold_tf.get("mean_nll")
+    cached_nll = cached_tf.get("mean_nll")
+    finite_ok = (
+        bool(cold_tf.get("ok", False))
+        and bool(cached_tf.get("ok", False))
+        and isinstance(cold_nll, (int, float))
+        and isinstance(cached_nll, (int, float))
+        and math.isfinite(float(cold_nll))
+        and math.isfinite(float(cached_nll))
+    )
+    if not finite_ok:
+        return {
+            "ok": False,
+            "anchored": False,
+            "reason": "non_finite_or_failed_long_ctx_teacher_forcing",
+            "cold_probe": cold_tf,
+            "cached_probe": cached_tf,
+        }
+
+    cur = {
+        "cold_tokens": cold_tokens,
+        "cached_prefix_tokens": cached_prefix_tokens,
+        "cold_mean_nll": round(float(cold_nll), 6),
+        "cached_mean_nll": round(float(cached_nll), 6),
+    }
+    if not ref_path.is_file():
+        atomic_write_json(ref_path, cur)
+        return {
+            "ok": True,
+            "anchored": True,
+            "current": cur,
+            "reference": cur,
+            "delta_cold_nll": 0.0,
+            "delta_cached_nll": 0.0,
+        }
+
+    ref = json.loads(ref_path.read_text(encoding="utf-8"))
+    d_cold = abs(float(cur["cold_mean_nll"]) - float(ref["cold_mean_nll"]))
+    d_cached = abs(float(cur["cached_mean_nll"]) - float(ref["cached_mean_nll"]))
+    passed = bool(d_cold <= max_delta_nll and d_cached <= max_delta_nll)
+    return {
+        "ok": passed,
+        "anchored": False,
+        "current": cur,
+        "reference": ref,
+        "delta_cold_nll": round(d_cold, 6),
+        "delta_cached_nll": round(d_cached, 6),
+        "max_delta_nll": max_delta_nll,
+        "reason": "" if passed else f"long_ctx_kv_nll_drift (cold={d_cold:.4f}, cached={d_cached:.4f} > {max_delta_nll})",
+    }
+
+
 def _collect_engine_telemetry(rpc_url: str | None, trace_dir: Path, profile_bs: int = 4) -> dict[str, Any]:
     if not rpc_url:
         return {"available": False}
@@ -446,22 +526,25 @@ def main() -> int:
         rpc_urls = dict(startup_info.get("worker_rpc_urls") or {})
         rpc_url = next(iter(rpc_urls.values()), None)
 
-        # 1. Strict PD KV-Pool & Sequence Accuracy Gate
+        eval_pool = str(os.environ.get("OIX_EVAL_POOL") or launch_cfg.get("pool") or "default").strip().lower()
+        is_fast_pool = eval_pool == "fast"
+
+        # 1. Layer-1/2 Accuracy Gate (Fast pool: quick Golden sanity; Slow pool: full Golden + Teacher-Forcing)
         golden_res = run_http_open_loop_bench(
             inf_url,
-            GOLDEN_ACCURACY_PROMPTS[:2] if a.quick_smoke else GOLDEN_ACCURACY_PROMPTS,
-            max_tokens=48 if a.quick_smoke else 64,
+            GOLDEN_ACCURACY_PROMPTS[:2] if (a.quick_smoke or is_fast_pool) else GOLDEN_ACCURACY_PROMPTS,
+            max_tokens=32 if (a.quick_smoke or is_fast_pool) else 64,
             concurrency=1,
             temperature=0.0,
             timeout_s=180.0,
         )
         acc_gate = verify_sequence_accuracy_gate(
             golden_res.get("outputs") or [],
-            expected_substrings=GOLDEN_ACCURACY_ANCHORS[:2] if a.quick_smoke else GOLDEN_ACCURACY_ANCHORS,
+            expected_substrings=GOLDEN_ACCURACY_ANCHORS[:2] if (a.quick_smoke or is_fast_pool) else GOLDEN_ACCURACY_ANCHORS,
         )
         tf_probe = run_http_teacher_forcing_probe(
             inf_url,
-            GOLDEN_ACCURACY_PROMPTS[:2] if a.quick_smoke else GOLDEN_ACCURACY_PROMPTS,
+            GOLDEN_ACCURACY_PROMPTS[:2] if (a.quick_smoke or is_fast_pool) else GOLDEN_ACCURACY_PROMPTS,
             timeout_s=120.0,
         )
 
@@ -474,24 +557,60 @@ def main() -> int:
         except Exception:
             tok = None
 
+        slicer = BlindPromptSlicer(_load_corpus_docs(a.prompts_json), tokenizer=tok)
+
+        # 2b. Layer-2 Real-Workload Long-Context Cold (>16K) + 48K Cached-Prefix KV Fidelity Gate (Slow/default pool)
+        long_ctx_kv_gate: dict[str, Any] = {"ok": True, "skipped": True, "pool": eval_pool}
+        if not is_fast_pool and not a.quick_smoke and bool(launch_cfg.get("enable_long_ctx_kv_verify", True)):
+            ref_file = (
+                (exp_dir / "artifacts" / "slow_long_ctx_kv_ref.json")
+                if exp_dir is not None
+                else (cand_art_dir / "slow_long_ctx_kv_ref.json")
+            )
+            long_ctx_kv_gate = verify_long_context_kv_fidelity(
+                inf_url,
+                slicer=slicer,
+                ref_path=ref_file,
+                cold_tokens=int(launch_cfg.get("kv_verify_cold_tokens", 18432)),
+                cached_prefix_tokens=int(launch_cfg.get("kv_verify_cached_prefix_tokens", 49152)),
+                suffix_tokens=int(launch_cfg.get("kv_verify_suffix_tokens", 1024)),
+                max_delta_nll=float(launch_cfg.get("kv_verify_max_delta_nll", 0.15)),
+            )
+
         regimes = list(launch_cfg.get("prefill_regimes") or DEFAULT_MAAS_PREFILL_REGIMES)
         if a.quick_smoke:
             regimes = [
                 {"bs": 2, "tokens": 1027, "cached_prefix_tokens": 0},
                 {"bs": 2, "tokens": 1031, "cached_prefix_tokens": 8192},
             ]
+        elif is_fast_pool and "prefill_regimes" not in launch_cfg:
+            # Fast pool screens all 4 MaaS shapes rapidly with 8K cached prefix on 9-layer Fast Tier
+            regimes = [
+                {"bs": 2, "tokens": 1291, "cached_prefix_tokens": 0},
+                {"bs": 4, "tokens": 3573, "cached_prefix_tokens": 0},
+                {"bs": 8, "tokens": 4877, "cached_prefix_tokens": 0},
+                {"bs": 2, "tokens": 3137, "cached_prefix_tokens": 8192},
+            ]
         length_jitter = int(launch_cfg.get("prefill_length_jitter", a.length_jitter))
         eval_plan = build_blind_eval_plan(regimes, length_jitter=length_jitter)
-        slicer = BlindPromptSlicer(_load_corpus_docs(a.prompts_json), tokenizer=tok)
 
         # 3. Execute 4-Regime Blind Prefill Matrix (R1-R4)
+        eff_reps = 1 if a.quick_smoke else (int(launch_cfg.get("prefill_reps", 2 if is_fast_pool else a.reps)))
         matrix_res = evaluate_blind_prefill_matrix(
             inf_url,
             slicer=slicer,
             eval_plan=eval_plan,
-            reps=1 if a.quick_smoke else int(launch_cfg.get("prefill_reps", a.reps)),
+            reps=eff_reps,
             jitter_enabled=(length_jitter > 0),
         )
+
+        # Verify R4 genuinely hit >=85% prefix cache on Slow pool whenever /metrics reports counters
+        r4_hit_ok = True
+        for rinfo in (matrix_res.get("regimes") or {}).values():
+            if int(rinfo.get("cached_prefix_tokens") or 0) > 0:
+                hr = rinfo.get("prefix_cache_hit_ratio")
+                if not is_fast_pool and isinstance(hr, (int, float)) and float(hr) < 0.85:
+                    r4_hit_ok = False
 
         # 4. Collect Engine-Tier CUPTI + inductor_radar + graph audit telemetry
         engine_metrics = _collect_engine_telemetry(
@@ -501,11 +620,18 @@ def main() -> int:
         )
 
         primary_metric_ms = matrix_res.get("geomean_ms")
-        overall_ok = bool(acc_gate.get("ok", False) and matrix_res.get("ok", False) and primary_metric_ms is not None)
+        overall_ok = bool(
+            acc_gate.get("ok", False)
+            and long_ctx_kv_gate.get("ok", False)
+            and matrix_res.get("ok", False)
+            and r4_hit_ok
+            and primary_metric_ms is not None
+        )
 
         payload_out = {
             "ok": overall_ok,
             "engine": "vllm",
+            "pool": eval_pool,
             "mode": launch_cfg.get("mode", "colocated"),
             "primary_regime": "maas_prefill_4regime_geomean",
             "primary_metric_kind": "prefill_blind_4regime_geomean_ms",
@@ -514,6 +640,8 @@ def main() -> int:
             "accuracy": {
                 "sequence_gate": acc_gate,
                 "teacher_forcing": tf_probe,
+                "long_ctx_kv_fidelity": long_ctx_kv_gate,
+                "r4_prefix_hit_ok": r4_hit_ok,
             },
             "metrics": {
                 "prefill_blind_matrix": matrix_res,

@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Dual-Pool (`fast` + `slow`) OpenInferX GPU Node Launcher for 4xB300 Pods.
+
+Runs inside the resident B300 pod (e.g. via `b300_resident_supervisor.py --slot oix-vllm4`):
+  - Slow Pool (GPU 0,1 | NUMA-0 | /tmp/oix-vmm-slow.sock | port_offset=0):
+      Full 40-Layer Production MaaS `DEP2 + DSpark` + R1-R4 Blind Prefill + 48K Long-KV Verify.
+      Sole authority to promote `refs/oix/<exp>/champion`!
+  - Fast Pool (GPU 2,3 | NUMA-1 | /tmp/oix-vmm-fast.sock | port_offset=200):
+      9-Layer `Fast Tier` (`0..8`) DEP2 + rapid R1-R4 Blind Screening + Auto-Escalation to Slow Pool!
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def _numactl_prefix(node: int) -> list[str]:
+    if shutil.which("numactl") and Path(f"/sys/devices/system/node/node{node}").is_dir():
+        return ["numactl", f"--cpunodebind={node}", f"--preferred={node}"]
+    return []
+
+
+def _spawn_vmm(oix_root: Path, python_bin: str, sock: Path, gpus: str, numa_node: int, log_file: Path) -> subprocess.Popen:
+    env = dict(os.environ)
+    env["CUDA_VISIBLE_DEVICES"] = gpus
+    env["PYTHONPATH"] = f"{oix_root / 'src'}:{env.get('PYTHONPATH', '')}".rstrip(":")
+    sock.unlink(missing_ok=True)
+    cmd = [*_numactl_prefix(numa_node), python_bin, str(oix_root / "scripts" / "oix-vmm"), "start", "--foreground", "--socket", str(sock)]
+    lf = log_file.open("ab")
+    return subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT)
+
+
+def _spawn_pool_worker(
+    *,
+    oix_root: Path,
+    exp_dir: Path,
+    python_bin: str,
+    pool: str,
+    gpus: str,
+    numa_node: int,
+    vmm_sock: Path,
+    port_offset: int,
+    escalate_to_pool: str | None,
+    escalate_min_speedup: float,
+    log_file: Path,
+) -> subprocess.Popen:
+    env = dict(os.environ)
+    env["CUDA_VISIBLE_DEVICES"] = gpus
+    env["OIX_BASE_PORT_OFFSET"] = str(port_offset)
+    env["OIX_VMM_CUSTODY_SOCK"] = str(vmm_sock)
+    env["PYTHONPATH"] = f"{oix_root / 'src'}:{env.get('PYTHONPATH', '')}".rstrip(":")
+    cmd = [
+        *_numactl_prefix(numa_node),
+        python_bin,
+        str(oix_root / "scripts" / "oix-worker"),
+        "--exp-dir",
+        str(exp_dir),
+        "--pool",
+        pool,
+        "--loop",
+        "--python-bin",
+        python_bin,
+        "--vmm-socket",
+        str(vmm_sock),
+    ]
+    if escalate_to_pool:
+        cmd.extend(["--escalate-to-pool", escalate_to_pool, "--escalate-min-speedup", str(escalate_min_speedup)])
+    lf = log_file.open("ab")
+    return subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Launch OpenInferX Dual-Pool (Fast NUMA-1 + Slow NUMA-0) on 4xB300")
+    ap.add_argument("--exp-dir", type=Path, required=True)
+    ap.add_argument("--oix-root", type=Path, default=Path("/gpfs/users/jixinpeng/OpenInferX"))
+    ap.add_argument("--python-bin", default="/opt/vllm-venv/bin/python3")
+    ap.add_argument("--slow-gpus", default="0,1")
+    ap.add_argument("--fast-gpus", default="2,3")
+    ap.add_argument("--slow-numa", type=int, default=0)
+    ap.add_argument("--fast-numa", type=int, default=1)
+    ap.add_argument("--slow-vmm-sock", type=Path, default=Path("/tmp/oix-vmm-slow.sock"))
+    ap.add_argument("--fast-vmm-sock", type=Path, default=Path("/tmp/oix-vmm-fast.sock"))
+    ap.add_argument("--escalate-min-speedup", type=float, default=1.015)
+    ap.add_argument("--enable-vmm", action="store_true", default=True)
+    ap.add_argument("--no-vmm", dest="enable_vmm", action="store_false")
+    a = ap.parse_args()
+
+    exp_dir = a.exp_dir.expanduser().resolve()
+    oix_root = a.oix_root.expanduser().resolve()
+    log_dir = exp_dir / "logs" / "dual_pool"
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    procs: dict[str, subprocess.Popen] = {}
+    stop = False
+
+    def _handle_sig(_sig, _frame):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+
+    try:
+        if a.enable_vmm:
+            print(f"[oix-dual-pool] starting slow VMM ({a.slow_vmm_sock}) on GPUs={a.slow_gpus} NUMA={a.slow_numa}", flush=True)
+            procs["vmm_slow"] = _spawn_vmm(oix_root, a.python_bin, a.slow_vmm_sock, a.slow_gpus, a.slow_numa, log_dir / "vmm_slow.log")
+            print(f"[oix-dual-pool] starting fast VMM ({a.fast_vmm_sock}) on GPUs={a.fast_gpus} NUMA={a.fast_numa}", flush=True)
+            procs["vmm_fast"] = _spawn_vmm(oix_root, a.python_bin, a.fast_vmm_sock, a.fast_gpus, a.fast_numa, log_dir / "vmm_fast.log")
+            time.sleep(3.0)
+
+        print(f"[oix-dual-pool] starting SLOW worker (GPUs={a.slow_gpus}, NUMA={a.slow_numa}, port+0)", flush=True)
+        procs["worker_slow"] = _spawn_pool_worker(
+            oix_root=oix_root,
+            exp_dir=exp_dir,
+            python_bin=a.python_bin,
+            pool="slow",
+            gpus=a.slow_gpus,
+            numa_node=a.slow_numa,
+            vmm_sock=a.slow_vmm_sock,
+            port_offset=0,
+            escalate_to_pool=None,
+            escalate_min_speedup=a.escalate_min_speedup,
+            log_file=log_dir / "worker_slow.log",
+        )
+        print(f"[oix-dual-pool] starting FAST worker (GPUs={a.fast_gpus}, NUMA={a.fast_numa}, port+200, escalate->slow)", flush=True)
+        procs["worker_fast"] = _spawn_pool_worker(
+            oix_root=oix_root,
+            exp_dir=exp_dir,
+            python_bin=a.python_bin,
+            pool="fast",
+            gpus=a.fast_gpus,
+            numa_node=a.fast_numa,
+            vmm_sock=a.fast_vmm_sock,
+            port_offset=200,
+            escalate_to_pool="slow",
+            escalate_min_speedup=a.escalate_min_speedup,
+            log_file=log_dir / "worker_fast.log",
+        )
+
+        while not stop:
+            for name, p in list(procs.items()):
+                rc = p.poll()
+                if rc is not None:
+                    print(f"[oix-dual-pool] WARNING: {name} exited rc={rc}; restarting in 5s", flush=True)
+                    time.sleep(5.0)
+                    if stop:
+                        break
+                    if name == "worker_slow":
+                        procs[name] = _spawn_pool_worker(
+                            oix_root=oix_root, exp_dir=exp_dir, python_bin=a.python_bin,
+                            pool="slow", gpus=a.slow_gpus, numa_node=a.slow_numa,
+                            vmm_sock=a.slow_vmm_sock, port_offset=0, escalate_to_pool=None,
+                            escalate_min_speedup=a.escalate_min_speedup, log_file=log_dir / "worker_slow.log",
+                        )
+                    elif name == "worker_fast":
+                        procs[name] = _spawn_pool_worker(
+                            oix_root=oix_root, exp_dir=exp_dir, python_bin=a.python_bin,
+                            pool="fast", gpus=a.fast_gpus, numa_node=a.fast_numa,
+                            vmm_sock=a.fast_vmm_sock, port_offset=200, escalate_to_pool="slow",
+                            escalate_min_speedup=a.escalate_min_speedup, log_file=log_dir / "worker_fast.log",
+                        )
+                    elif name == "vmm_slow":
+                        procs[name] = _spawn_vmm(oix_root, a.python_bin, a.slow_vmm_sock, a.slow_gpus, a.slow_numa, log_dir / "vmm_slow.log")
+                    elif name == "vmm_fast":
+                        procs[name] = _spawn_vmm(oix_root, a.python_bin, a.fast_vmm_sock, a.fast_gpus, a.fast_numa, log_dir / "vmm_fast.log")
+            time.sleep(2.0)
+    finally:
+        for p in procs.values():
+            try:
+                p.terminate()
+            except Exception:
+                pass
+        for p in procs.values():
+            try:
+                p.wait(timeout=8.0)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

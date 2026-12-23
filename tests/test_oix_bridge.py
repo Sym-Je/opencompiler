@@ -14,8 +14,9 @@ from opencompiler.oix_bridge.eval_vllm_prefill_blind import (
     DEFAULT_MAAS_PREFILL_REGIMES,
     build_blind_eval_plan,
     evaluate_blind_prefill_matrix,
+    verify_long_context_kv_fidelity,
 )
-from opencompiler.oix_bridge.orchestrator import build_oix_lane_prompt, run_oix_campaign
+from opencompiler.oix_bridge.orchestrator import _read_oix_progress, build_oix_lane_prompt, run_oix_campaign
 from opencompiler.oix_bridge.plan_topology import plan_vllm_topologies
 
 
@@ -137,7 +138,73 @@ class TestOixBridge(unittest.TestCase):
             )
             self.assertIn("CUDA_VISIBLE_DEVICES=2", prompt)
             self.assertIn("oix-submit", prompt)
+            self.assertIn("--pool fast", prompt)
             self.assertIn("--enable-ep-weight-filter", prompt)
+
+    def test_long_ctx_kv_fidelity_gate_anchor_pass_and_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ref_path = Path(td) / "slow_long_ctx_kv_ref.json"
+            slicer = BlindPromptSlicer(["alpha beta gamma delta epsilon zeta eta theta " * 200])
+
+            nll_seq = iter([
+                {"ok": True, "mean_nll": 1.80},
+                {"ok": True, "mean_nll": 1.42},
+                # Pass candidate (within 0.15)
+                {"ok": True, "mean_nll": 1.83},
+                {"ok": True, "mean_nll": 1.44},
+                # Corrupted candidate (drifts > 0.15 on cached >16K path!)
+                {"ok": True, "mean_nll": 1.81},
+                {"ok": True, "mean_nll": 2.35},
+            ])
+
+            with (
+                mock.patch(
+                    "opencompiler.oix_bridge.eval_vllm_prefill_blind._fire_sync_batch",
+                    return_value={"ok": True, "wall_ms": 50.0, "ttft_p50_ms": 50.0, "ttft_max_ms": 50.0, "completed": 1, "total": 1, "prompt_tokens": 512},
+                ),
+                mock.patch(
+                    "opencompiler.oix_bridge.eval_vllm_prefill_blind.run_http_teacher_forcing_probe",
+                    side_effect=lambda *_a, **_kw: next(nll_seq),
+                ),
+            ):
+                r_base = verify_long_context_kv_fidelity(
+                    "http://127.0.0.1:8000", slicer=slicer, ref_path=ref_path,
+                    cold_tokens=512, cached_prefix_tokens=1024, suffix_tokens=128,
+                )
+                self.assertTrue(r_base["ok"])
+                self.assertTrue(r_base["anchored"])
+                self.assertTrue(ref_path.is_file())
+
+                r_pass = verify_long_context_kv_fidelity(
+                    "http://127.0.0.1:8000", slicer=slicer, ref_path=ref_path,
+                    cold_tokens=512, cached_prefix_tokens=1024, suffix_tokens=128,
+                )
+                self.assertTrue(r_pass["ok"])
+                self.assertFalse(r_pass["anchored"])
+
+                r_fail = verify_long_context_kv_fidelity(
+                    "http://127.0.0.1:8000", slicer=slicer, ref_path=ref_path,
+                    cold_tokens=512, cached_prefix_tokens=1024, suffix_tokens=128,
+                )
+                self.assertFalse(r_fail["ok"])
+                self.assertIn("long_ctx_kv_nll_drift", r_fail["reason"])
+
+            # Also verify dual-pool progress aggregator
+            exp_dir = Path(td) / "exp"
+            (exp_dir / "eval_queue_fast" / "done").mkdir(parents=True)
+            (exp_dir / "eval_queue_slow" / "done").mkdir(parents=True)
+            (exp_dir / "eval_queue_fast" / "done" / "f1.json").write_text(
+                json.dumps({"receipt": {"cand_id": "f1", "ok": True, "promoted": False, "primary_metric_ms": 35.0}}),
+                encoding="utf-8",
+            )
+            (exp_dir / "eval_queue_slow" / "done" / "s1.json").write_text(
+                json.dumps({"receipt": {"cand_id": "s1", "ok": True, "promoted": True, "primary_metric_ms": 140.0}}),
+                encoding="utf-8",
+            )
+            prog = _read_oix_progress(exp_dir)
+            self.assertEqual(prog["pools"]["fast"]["best_cand_id"], "f1")
+            self.assertEqual(prog["pools"]["slow"]["best_cand_id"], "s1")
+            self.assertEqual(prog["best_cand_id"], "s1")
 
 
 if __name__ == "__main__":
