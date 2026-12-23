@@ -237,6 +237,135 @@ class TestOixBridge(unittest.TestCase):
             self.assertFalse(g4["ok"])
             self.assertIn("dspark_no_drafts_executed", g4["reason"])
 
+    def test_hot_patch_apc_reset_paired_baseline_and_rollback_fail_closed(self) -> None:
+        import os
+        import opencompiler.oix_bridge.eval_vllm_prefill_blind as ev_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            exp_dir = root / "exp"
+            (exp_dir / "artifacts").mkdir(parents=True)
+            bdir = root / "bundle"
+            bdir.mkdir()
+            (bdir / "manifest.json").write_text(json.dumps({"entrypoint": "forward.py", "recapture_graphs": False}), encoding="utf-8")
+            (bdir / "forward.py").write_text("def build(ctx): return None\n", encoding="utf-8")
+            attached = root / "attached.json"
+            attached.write_text(
+                json.dumps({
+                    "ok": True,
+                    "inference_url": "http://127.0.0.1:8000",
+                    "worker_rpc_urls": {"vllm-0": "http://127.0.0.1:18000"},
+                }),
+                encoding="utf-8",
+            )
+            res_json = root / "eval_metrics.json"
+
+            # Case 1: Clean hot_patch -> swap -> APC reset -> eval -> rollback -> APC reset -> paired baseline (with jitter!)
+            apc_resets: list[str] = []
+            rpc_actions: list[str] = []
+            jitter_flags: list[bool] = []
+
+            def fake_rpc(_url, payload, **_kw):
+                act = payload.get("action")
+                rpc_actions.append(str(act))
+                if act == "status":
+                    return {"ok": True, "generation": 1, "retired": False, "active_candidate_id": None}
+                if act in ("direct_swap", "restore_baseline", "timing_reset", "timing_snapshot", "audit_graphs", "inductor_radar"):
+                    return {"ok": True, "generation": 2}
+                return {"ok": True}
+
+            matrix_lat = iter([140.0, 154.0])  # candidate=140ms, paired_baseline=154ms -> 1.10x!
+
+            def fake_matrix(_url, **kw):
+                jitter_flags.append(bool(kw.get("jitter_enabled")))
+                ms = next(matrix_lat)
+                return {"ok": True, "geomean_ms": ms, "geomean_cv_pct": 1.2, "regimes": {}}
+
+            spec_iter = iter([
+                {"found": True, "totals": {"drafts": 0.0, "draft_tokens": 0.0, "accepted_tokens": 0.0, "verified_tokens": 0.0}, "acc_pos": {0: 0.0}, "draft_pos": {0: 0.0}},
+                {"found": True, "totals": {"drafts": 40.0, "draft_tokens": 200.0, "accepted_tokens": 100.0, "verified_tokens": 200.0}, "acc_pos": {0: 32.0}, "draft_pos": {0: 40.0}},
+            ])
+            env_patch = {
+                "OIX_EXP_DIR": str(exp_dir),
+                "OIX_CAND_ARTIFACT_DIR": str(root / "cand_art"),
+                "OIX_EVAL_RESULT_JSON": str(res_json),
+                "OIX_PD_ATTACHED_STARTUP_JSON": str(attached),
+                "OIX_HOT_PATCH_BUNDLE_DIR": str(bdir),
+                "OIX_HOT_PATCH_CAND_ID": "hp-test-1",
+                "OIX_LAUNCH_ARGS_JSON": json.dumps({
+                    "model_path": "/tmp/mock",
+                    "speculative_config": {"method": "dspark", "num_speculative_tokens": 5},
+                    "enable_long_ctx_kv_verify": False,
+                    "prefill_length_jitter": 63,
+                }),
+            }
+            with (
+                mock.patch.dict(os.environ, env_patch, clear=False),
+                mock.patch.object(ev_mod, "_post_worker_rpc", side_effect=fake_rpc),
+                mock.patch.object(ev_mod, "_reset_vllm_prefix_cache", side_effect=lambda u: apc_resets.append(u) or {"ok": True}),
+                mock.patch.object(ev_mod, "_scrape_spec_decode_counters", side_effect=lambda _u: next(spec_iter)),
+                mock.patch.object(ev_mod, "run_http_open_loop_bench", return_value={"ok": True, "outputs": ["Prefill vs decode", "The answer is 1610", "def binary_search(arr, target): return -1", "NVLink switch provides full bisection bandwidth"]}),
+                mock.patch.object(ev_mod, "run_http_teacher_forcing_probe", return_value={"ok": True, "logprobs": [-0.1, -0.2, -0.1, -0.1]}),
+                mock.patch.object(ev_mod, "evaluate_blind_prefill_matrix", side_effect=fake_matrix),
+                mock.patch("sys.argv", ["eval_vllm_prefill_blind.py"]),
+            ):
+                rc = ev_mod.main()
+            self.assertEqual(rc, 0)
+            out1 = json.loads(res_json.read_text(encoding="utf-8"))
+            self.assertTrue(out1["ok"])
+            self.assertFalse(out1["cluster_needs_restart"])
+            self.assertEqual(len(apc_resets), 2)  # once after direct_swap, once after restore_baseline!
+            self.assertEqual(jitter_flags, [True, True])  # paired baseline MUST match candidate jitter!
+            self.assertAlmostEqual(out1["metrics"]["hot_patch"]["paired_same_process_speedup"], 1.1, places=3)
+
+            # Case 2: restore_baseline fails -> MUST fail closed and set cluster_needs_restart=True!
+            def fake_rpc_rb_fail(_url, payload, **_kw):
+                act = payload.get("action")
+                if act == "restore_baseline":
+                    return {"ok": False, "retired": True, "error": "boom"}
+                if act == "status":
+                    return {"ok": True, "generation": 1, "retired": False, "active_candidate_id": None}
+                return {"ok": True, "generation": 2}
+
+            spec_iter2 = iter([
+                {"found": True, "totals": {"drafts": 0.0, "draft_tokens": 0.0, "accepted_tokens": 0.0, "verified_tokens": 0.0}, "acc_pos": {0: 0.0}, "draft_pos": {0: 0.0}},
+                {"found": True, "totals": {"drafts": 40.0, "draft_tokens": 200.0, "accepted_tokens": 100.0, "verified_tokens": 200.0}, "acc_pos": {0: 32.0}, "draft_pos": {0: 40.0}},
+            ])
+            with (
+                mock.patch.dict(os.environ, env_patch, clear=False),
+                mock.patch.object(ev_mod, "_post_worker_rpc", side_effect=fake_rpc_rb_fail),
+                mock.patch.object(ev_mod, "_reset_vllm_prefix_cache", return_value={"ok": True}),
+                mock.patch.object(ev_mod, "_scrape_spec_decode_counters", side_effect=lambda _u: next(spec_iter2)),
+                mock.patch.object(ev_mod, "run_http_open_loop_bench", return_value={"ok": True, "outputs": ["Prefill vs decode", "The answer is 1610", "def binary_search(arr, target): return -1", "NVLink switch provides full bisection bandwidth"]}),
+                mock.patch.object(ev_mod, "run_http_teacher_forcing_probe", return_value={"ok": True, "logprobs": [-0.1, -0.2, -0.1, -0.1]}),
+                mock.patch.object(ev_mod, "evaluate_blind_prefill_matrix", return_value={"ok": True, "geomean_ms": 140.0, "geomean_cv_pct": 1.2, "regimes": {}}),
+                mock.patch("sys.argv", ["eval_vllm_prefill_blind.py"]),
+            ):
+                rc2 = ev_mod.main()
+            self.assertEqual(rc2, 1)
+            out2 = json.loads(res_json.read_text(encoding="utf-8"))
+            self.assertFalse(out2["ok"])
+            self.assertTrue(out2["cluster_needs_restart"])
+            self.assertIn("hot_patch_rollback_failed", out2["failure_reason"])
+
+            # Verify lane-3 prompt uses --patch-bundle-dir and no longer mentions max_tokens=1 shortcut
+            p3 = build_oix_lane_prompt(
+                worker_id="neon-lane-3",
+                lane_name="lane-3",
+                lane_dir=root,
+                exp_dir=exp_dir,
+                oix_root=Path("/gpfs/users/jixinpeng/OpenInferX"),
+                engine_python="/opt/vllm-venv/bin/python3",
+                model_name="DeepSeek-V4.1-Flash-1214",
+                hardware_desc="4xB300",
+                budget_minutes=600,
+                bench_gpu_id=None,
+                playbook_path=None,
+            )
+            self.assertIn("--patch-bundle-dir", p3)
+            self.assertIn("<=4.5%", p3)
+            self.assertNotIn("max_tokens=1", p3)
+
 
 if __name__ == "__main__":
     unittest.main()

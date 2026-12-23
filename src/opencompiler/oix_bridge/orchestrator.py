@@ -42,7 +42,7 @@ LANE_FOCUS_MAP: dict[str, str] = {
     ),
     "lane-3": (
         "**Primary Attack Focus (DSpark Prefill Cost & Chunked-Prefill / APC / Model-Runner Overhead)**: "
-        "Target DSpark (`γ=5`) draft-path overhead during Prefill-only requests (`max_tokens=1`), "
+        "Target DSpark (`γ=5`) Prefill Context-KV compute/fusion overhead (preserving 100% Spec-KV integrity under `max_tokens=2`), "
         "prefix-cache block-table / slot-mapping host prep on R4 (`48K` APC hit), V1 `GPUModelRunner` "
         "input-prep / chunked-prefill scheduling overhead, and safe `launch_args` / `kernel_config` co-design."
     ),
@@ -104,18 +104,19 @@ def build_oix_lane_prompt(
    - Create a tiny patch bundle directory inside `{exp_dir}/artifacts/bundles/{lane_name}-<id>/` containing:
      - `manifest.json`: `{{"entrypoint": "forward.py", "recapture_graphs": false}}` (set `"recapture_graphs": false` for eager/Prefill-only paths outside CUDA graphs → `0.1s` swap & ~25s total; set `"recapture_graphs": true` if patching a `CUSTOM_OP_TRAMPOLINE_REGISTRY` op captured inside `FULL_AND_PIECEWISE` CUDA graphs → ~55s swap).
      - `forward.py`: defines `def build(ctx):` using transactional hooks (`ctx.replace_at_commit(obj, "method", new_fn)`, `ctx.replace_dict_item(d, k, v)`, `ctx.replace_custom_op("vllm::<op>", new_fn)`, `ctx.compile_cuda(...)`) — automatically rolled back to `CanonicalBaseline` after eval!
+   - **IMPORTANT for 0-reboot resident reuse**: Before submitting a Mode A `hot_patch`, ensure `{lane_dir}` is clean and its `HEAD` matches the current Champion (`git -C {lane_dir} reset --hard refs/oix/dsv41-vllm-dep2-prefill-dual/champion 2>/dev/null || true`) so ALL 4 lanes hit the exact same warm resident vLLM process (~25–35s turnaround)!
    - Submit WITHOUT cold-restarting vLLM:
      ```bash
      PYTHONPATH={oix_root}/src python3 {oix_root}/scripts/oix-submit \\
        --exp-dir {exp_dir} \\
        --lane {lane_name} \\
        --cand-id {lane_name}-hp-<short-id> \\
-       --patch-bundle {exp_dir}/artifacts/bundles/{lane_name}-<short-id> \\
+       --patch-bundle-dir {exp_dir}/artifacts/bundles/{lane_name}-<short-id> \\
        --hypothesis "<one-sentence physical hypothesis>"
      ```
-   - Inspect `{exp_dir}/eval_queue/done/<cand_id>.json`: check `receipt.ok`, `receipt.primary_metric_ms`, `metrics.hot_patch.paired_same_process_speedup`, `accuracy.long_ctx_kv_fidelity`, and `accuracy.dspark_spec_fidelity` (`acc_len`, `pos0`).
-3. **MODE B — Cold-Restart Git Commit Promotion (~10 min, ONLY for landing verified `hot_patch` wins or non-hot-patchable scheduler/startup edits)**:
-   - Once you have 1+ verified `hot_patch` wins (or need to edit vLLM startup/scheduler/CUDA-graph-init code that cannot be hot-patched), write the clean, minimal, PR-ready change into `{lane_dir}`, run `python3 -m py_compile <changed.py>`, `git commit -am "<concise message>"`, and submit WITHOUT `--patch-bundle` to promote `refs/oix/<exp>/champion`:
+   - Inspect `{exp_dir}/eval_queue/done/<cand_id>.json`: check `receipt.ok`, `receipt.status` (`hot_patch_win_ready_to_commit` when beating Champion!), `receipt.primary_metric_ms`, `metrics.hot_patch.paired_same_process_speedup`, `accuracy.long_ctx_kv_fidelity`, and `accuracy.dspark_spec_fidelity` (`acc_len`, `pos0`).
+3. **MODE B — Cold-Restart Git Commit Promotion (~8 min, ONLY for landing verified `hot_patch` wins or non-hot-patchable scheduler/startup edits)**:
+   - Once you have 1+ verified `hot_patch` wins (`status=hot_patch_win_ready_to_commit` or `paired_same_process_speedup >= 1.015`, or need to edit vLLM startup/scheduler/CUDA-graph-init code that cannot be hot-patched), write the clean, minimal, PR-ready change into `{lane_dir}`, run `python3 -m py_compile <changed.py>`, `git commit -am "<concise message>"`, and submit WITHOUT `--patch-bundle-dir` to promote `refs/oix/<exp>/champion`:
      ```bash
      PYTHONPATH={oix_root}/src python3 {oix_root}/scripts/oix-submit \\
        --exp-dir {exp_dir} \\
@@ -128,7 +129,7 @@ def build_oix_lane_prompt(
 
 ## Hard Invariants (NEVER Violate)
 - **Strict PD Main-KV & Spec-KV Integrity**: NEVER alter KV cache layout/page size/quant format, NEVER skip attention/MoE/indexer work, and NEVER skip/corrupt DSpark Context KV precomputation! Benchmark requests run `max_tokens=2` (scoring pure streaming TTFT while verifying token #2 with DSpark) so both Main-KV (`18K` Cold + `48K` Cached Teacher-Forcing NLL `delta <= 0.15`) and Spec-KV (piggybacked Prometheus `mean_acc_len >= 2.30` & `<= 5%` drop, `pos0` drop `<= 0.06`) are enforced fail-closed on every run.
-- **Production MaaS Generalization (NO Exact-M Overfitting)**: Scoring uses the hidden 4-regime MaaS blind Prefill matrix (`R1 B2 <=2K`, `R2 B4 2K-5K`, `R3 B8 5K-10K chunk boundary`, `R4 B2 48K cached KV + 3.1K suffix`) with per-eval `±63` token jitter and per-rep `+0/+3/+7/+11` prime offsets + fail-closed CV noise gate (`<=2.5%` Slow / `<=5.0%` Fast). Exact-`M` lazy CUDA-graph caches get **0% hit rate** — optimize genuine dynamic-`M` compute, communication, memory traffic, and launch overhead across ALL 4 regimes!
+- **Production MaaS Generalization (NO Exact-M Overfitting)**: Scoring uses the hidden 4-regime MaaS blind Prefill matrix (`R1 B2 <=2K`, `R2 B4 2K-5K`, `R3 B8 5K-10K chunk boundary`, `R4 B2 48K cached KV + 3.1K suffix`) with per-eval `±63` token jitter and per-rep `+0/+3/+7/+11` prime offsets + fail-closed CV noise gate (`<=4.5%`, top-1 trimmed over 4 reps). Exact-`M` lazy CUDA-graph caches get **0% hit rate** — optimize genuine dynamic-`M` compute, communication, memory traffic, and launch overhead across ALL 4 regimes!
 - **Live MaaS P0-1 Guard**: NEVER enable `--enable-ep-weight-filter` on DSpark models (silently skips 87.5% of draft experts).
 - **No AOT package builds**: Never run `pip install` / `cmake` / `ninja` full builds; use Python/Triton or `openinferx.accel.compile_cache.compile_cuda_cas` for instant C-ABI CUDA kernels.
 """
@@ -314,8 +315,11 @@ def run_oix_campaign(
                 else:
                     turn_prompt = (
                         "Continue optimizing: inspect your latest `eval_queue/done/` receipt plus `ledger/board.jsonl` "
-                        "and `ledger/lineage.jsonl`, sync onto any newer Champion, iterate on the next highest-impact "
-                        "Prefill bottleneck across R1-R4, commit cleanly, and submit via `oix-submit`."
+                        "and `ledger/lineage.jsonl`, sync onto any newer Champion (`git reset --hard refs/oix/dsv41-vllm-dep2-prefill-dual/champion`), "
+                        "and iterate on the next highest-impact Prefill bottleneck across R1-R4. "
+                        "DEFAULT to MODE A (`--patch-bundle-dir` in-process `hot_patch`, ~25-35s, zero reboot) for fast exploration; "
+                        "only use MODE B (clean git commit without `--patch-bundle-dir`) when landing a verified `hot_patch` win "
+                        "(`hot_patch_win_ready_to_commit`) into `refs/oix/.../champion` or editing non-hot-patchable startup/scheduler code."
                     )
                 try:
                     res = session.run_round(turn_prompt, timeout_s=remaining)

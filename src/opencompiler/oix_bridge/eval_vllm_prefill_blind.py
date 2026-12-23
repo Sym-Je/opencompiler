@@ -293,6 +293,26 @@ def evaluate_spec_kv_counters(
     }
 
 
+def _reset_vllm_prefix_cache(inf_url: str, *, timeout_s: float = 10.0) -> dict[str, Any]:
+    """Flush vLLM Automatic Prefix Cache (`POST /reset_prefix_cache`) between resident `hot_patch` runs.
+
+    Prevents a broken candidate from scoring a false-green on 18K/48K KV fidelity by hitting clean KV blocks
+    cached by a previous candidate or baseline inside the same resident vLLM process.
+    """
+    base = inf_url.rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3]
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(f"{base}/reset_prefix_cache", data=b"", method="POST")
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="ignore").strip()
+            body = json.loads(raw) if raw.startswith("{") else {"raw": raw}
+            return {"ok": bool(body.get("success", True)), "status": int(resp.status), "body": body}
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
 def _scrape_prefix_cache_counters(base_url: str) -> dict[str, float]:
     """Read vLLM Prometheus `/metrics` prefix cache hit/query totals (returns {} if unavailable)."""
     url = base_url.rstrip("/")
@@ -775,11 +795,39 @@ def main() -> int:
                     pass
             st_rpc = _post_worker_rpc(rpc_url, {"action": "status"}, timeout_s=30.0)
             if not st_rpc.get("ok") or st_rpc.get("retired"):
-                raise RuntimeError(f"Resident vLLM worker unhealthy/retired before hot_patch: {st_rpc}")
+                payload_retired = {
+                    "ok": False,
+                    "cluster_needs_restart": True,
+                    "failure_reason": f"Resident vLLM worker unhealthy/retired before hot_patch: {st_rpc}",
+                    "engine": "vllm",
+                    "pool": eval_pool,
+                    "mode": "hot_patch",
+                    "primary_metric_ms": None,
+                    "startup": startup_info,
+                    "hot_patch": {"enabled": True, "retired": True, "status": st_rpc},
+                    "evaluated_at": time.time(),
+                }
+                atomic_write_json(result_path, payload_retired)
+                print(f"OIX_METRICS_JSON: {json.dumps(payload_retired, ensure_ascii=False)}")
+                return 1
             if st_rpc.get("active_candidate_id") is not None:
                 rb0 = _post_worker_rpc(rpc_url, {"action": "restore_baseline"}, timeout_s=300.0)
                 if not rb0.get("ok"):
-                    raise RuntimeError(f"Pre-swap restore_baseline failed: {rb0}")
+                    payload_rb0 = {
+                        "ok": False,
+                        "cluster_needs_restart": True,
+                        "failure_reason": f"Pre-swap restore_baseline failed: {rb0}",
+                        "engine": "vllm",
+                        "pool": eval_pool,
+                        "mode": "hot_patch",
+                        "primary_metric_ms": None,
+                        "startup": startup_info,
+                        "hot_patch": {"enabled": True, "rollback_ok": False, "pre_restore": rb0},
+                        "evaluated_at": time.time(),
+                    }
+                    atomic_write_json(result_path, payload_rb0)
+                    print(f"OIX_METRICS_JSON: {json.dumps(payload_rb0, ensure_ascii=False)}")
+                    return 1
                 st_rpc = _post_worker_rpc(rpc_url, {"action": "status"}, timeout_s=30.0)
             gen0 = int(st_rpc.get("generation", 0))
             hot_patch_info = {
@@ -807,6 +855,7 @@ def main() -> int:
             if not swap_res.get("ok"):
                 payload_fail = {
                     "ok": False,
+                    "cluster_needs_restart": bool(swap_res.get("retired", False)),
                     "failure_reason": f"hot_patch direct_swap failed: {swap_res.get('error') or swap_res}",
                     "engine": "vllm",
                     "pool": eval_pool,
@@ -820,6 +869,8 @@ def main() -> int:
                 print(f"OIX_METRICS_JSON: {json.dumps(payload_fail, ensure_ascii=False)}")
                 return 1
             hot_patch_active = True
+            # Flush resident APC so 18K Cold & 48K Cached KV fidelity genuinely execute the swapped patch!
+            hot_patch_info["pre_eval_apc_reset"] = _reset_vllm_prefix_cache(inf_url)
 
         # 0. Snapshot DSpark Prometheus counters BEFORE Golden + R1-R4 (0.00s extra probe cost!)
         has_spec_cfg = bool(launch_cfg.get("speculative_config"))
@@ -1007,7 +1058,10 @@ def main() -> int:
             )
             hot_patch_info["rollback_elapsed_s"] = round(time.perf_counter() - t_rb0, 3)
             hot_patch_info["rollback_ok"] = bool(rb_res.get("ok", False))
+            hot_patch_info["rollback_result"] = rb_res
             hot_patch_active = False
+            if rb_res.get("ok"):
+                hot_patch_info["post_rollback_apc_reset"] = _reset_vllm_prefix_cache(inf_url)
             if rb_res.get("ok") and matrix_res.get("ok") and not a.quick_smoke:
                 with _exclusive_timing_lock():
                     paired_res = evaluate_blind_prefill_matrix(
@@ -1017,8 +1071,8 @@ def main() -> int:
                         reps=2,
                         warmup_reps=1,
                         bench_max_tokens=bench_max_tok,
-                        jitter_enabled=False,
-                        eval_tag=f"pbase{int(time.time()) % 10000}",
+                        jitter_enabled=(length_jitter > 0),
+                        eval_tag=f"pbase{int(time.time() * 1000) % 1000000:06d}",
                     )
                 if paired_res.get("ok") and paired_res.get("geomean_ms") and matrix_res.get("geomean_ms"):
                     paired_base_ms = float(paired_res["geomean_ms"])
@@ -1046,6 +1100,7 @@ def main() -> int:
         )
 
         primary_metric_ms = matrix_res.get("geomean_ms")
+        hp_rollback_ok = (not hot_patch_info.get("enabled")) or bool(hot_patch_info.get("rollback_ok", False))
         overall_ok = bool(
             acc_gate.get("ok", False)
             and long_ctx_kv_gate.get("ok", False)
@@ -1053,6 +1108,7 @@ def main() -> int:
             and matrix_res.get("ok", False)
             and cv_gate_ok
             and r4_hit_ok
+            and hp_rollback_ok
             and primary_metric_ms is not None
         )
         fail_reasons: list[str] = []
@@ -1068,9 +1124,12 @@ def main() -> int:
             fail_reasons.append(f"noisy_measurement_cv={matrix_res.get('geomean_cv_pct')}% > {max_cv_pct}%")
         if not r4_hit_ok:
             fail_reasons.append("r4_prefix_cache_hit_below_85pct")
+        if not hp_rollback_ok:
+            fail_reasons.append("hot_patch_rollback_failed")
 
         payload_out = {
             "ok": overall_ok,
+            "cluster_needs_restart": not hp_rollback_ok,
             "failure_reason": "; ".join(fail_reasons),
             "engine": "vllm",
             "pool": eval_pool,
