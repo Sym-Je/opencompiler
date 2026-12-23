@@ -27,9 +27,8 @@ def _numactl_prefix(node: int) -> list[str]:
     return []
 
 
-def _spawn_vmm(oix_root: Path, python_bin: str, sock: Path, gpus: str, numa_node: int, log_file: Path) -> subprocess.Popen:
+def _spawn_vmm(oix_root: Path, python_bin: str, sock: Path, numa_node: int, log_file: Path) -> subprocess.Popen:
     env = dict(os.environ)
-    env["CUDA_VISIBLE_DEVICES"] = gpus
     env["PYTHONPATH"] = f"{oix_root / 'src'}:{env.get('PYTHONPATH', '')}".rstrip(":")
     sock.unlink(missing_ok=True)
     cmd = [*_numactl_prefix(numa_node), python_bin, str(oix_root / "scripts" / "oix-vmm"), "start", "--foreground", "--socket", str(sock)]
@@ -43,7 +42,6 @@ def _spawn_pool_worker(
     exp_dir: Path,
     python_bin: str,
     pool: str,
-    gpus: str,
     numa_node: int,
     vmm_sock: Path,
     port_offset: int,
@@ -52,7 +50,6 @@ def _spawn_pool_worker(
     log_file: Path,
 ) -> subprocess.Popen:
     env = dict(os.environ)
-    env["CUDA_VISIBLE_DEVICES"] = gpus
     env["OIX_BASE_PORT_OFFSET"] = str(port_offset)
     env["OIX_VMM_CUSTODY_SOCK"] = str(vmm_sock)
     env["PYTHONPATH"] = f"{oix_root / 'src'}:{env.get('PYTHONPATH', '')}".rstrip(":")
@@ -109,10 +106,10 @@ def main() -> int:
 
     try:
         if a.enable_vmm:
-            print(f"[oix-dual-pool] starting slow VMM ({a.slow_vmm_sock}) on GPUs={a.slow_gpus} NUMA={a.slow_numa}", flush=True)
-            procs["vmm_slow"] = _spawn_vmm(oix_root, a.python_bin, a.slow_vmm_sock, a.slow_gpus, a.slow_numa, log_dir / "vmm_slow.log")
-            print(f"[oix-dual-pool] starting fast VMM ({a.fast_vmm_sock}) on GPUs={a.fast_gpus} NUMA={a.fast_numa}", flush=True)
-            procs["vmm_fast"] = _spawn_vmm(oix_root, a.python_bin, a.fast_vmm_sock, a.fast_gpus, a.fast_numa, log_dir / "vmm_fast.log")
+            print(f"[oix-dual-pool] starting slow VMM ({a.slow_vmm_sock}) on NUMA={a.slow_numa}", flush=True)
+            procs["vmm_slow"] = _spawn_vmm(oix_root, a.python_bin, a.slow_vmm_sock, a.slow_numa, log_dir / "vmm_slow.log")
+            print(f"[oix-dual-pool] starting fast VMM ({a.fast_vmm_sock}) on NUMA={a.fast_numa}", flush=True)
+            procs["vmm_fast"] = _spawn_vmm(oix_root, a.python_bin, a.fast_vmm_sock, a.fast_numa, log_dir / "vmm_fast.log")
             time.sleep(3.0)
 
         print(f"[oix-dual-pool] starting SLOW worker (GPUs={a.slow_gpus}, NUMA={a.slow_numa}, port+0)", flush=True)
@@ -121,7 +118,6 @@ def main() -> int:
             exp_dir=exp_dir,
             python_bin=a.python_bin,
             pool="slow",
-            gpus=a.slow_gpus,
             numa_node=a.slow_numa,
             vmm_sock=a.slow_vmm_sock,
             port_offset=0,
@@ -135,7 +131,6 @@ def main() -> int:
             exp_dir=exp_dir,
             python_bin=a.python_bin,
             pool="fast",
-            gpus=a.fast_gpus,
             numa_node=a.fast_numa,
             vmm_sock=a.fast_vmm_sock,
             port_offset=200,
@@ -155,21 +150,21 @@ def main() -> int:
                     if name == "worker_slow":
                         procs[name] = _spawn_pool_worker(
                             oix_root=oix_root, exp_dir=exp_dir, python_bin=a.python_bin,
-                            pool="slow", gpus=a.slow_gpus, numa_node=a.slow_numa,
+                            pool="slow", numa_node=a.slow_numa,
                             vmm_sock=a.slow_vmm_sock, port_offset=0, escalate_to_pool=None,
                             escalate_min_speedup=a.escalate_min_speedup, log_file=log_dir / "worker_slow.log",
                         )
                     elif name == "worker_fast":
                         procs[name] = _spawn_pool_worker(
                             oix_root=oix_root, exp_dir=exp_dir, python_bin=a.python_bin,
-                            pool="fast", gpus=a.fast_gpus, numa_node=a.fast_numa,
+                            pool="fast", numa_node=a.fast_numa,
                             vmm_sock=a.fast_vmm_sock, port_offset=200, escalate_to_pool="slow",
                             escalate_min_speedup=a.escalate_min_speedup, log_file=log_dir / "worker_fast.log",
                         )
                     elif name == "vmm_slow":
-                        procs[name] = _spawn_vmm(oix_root, a.python_bin, a.slow_vmm_sock, a.slow_gpus, a.slow_numa, log_dir / "vmm_slow.log")
+                        procs[name] = _spawn_vmm(oix_root, a.python_bin, a.slow_vmm_sock, a.slow_numa, log_dir / "vmm_slow.log")
                     elif name == "vmm_fast":
-                        procs[name] = _spawn_vmm(oix_root, a.python_bin, a.fast_vmm_sock, a.fast_gpus, a.fast_numa, log_dir / "vmm_fast.log")
+                        procs[name] = _spawn_vmm(oix_root, a.python_bin, a.fast_vmm_sock, a.fast_numa, log_dir / "vmm_fast.log")
             time.sleep(2.0)
     finally:
         for p in procs.values():
