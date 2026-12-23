@@ -27,13 +27,50 @@ def _numactl_prefix(node: int) -> list[str]:
     return []
 
 
+def _cleanup_stale_node_procs() -> None:
+    """Terminate any orphaned vLLM/oix-worker/oix-vmm processes left by a previous generation."""
+    my_pid = os.getpid()
+    patterns = (
+        "vllm.entrypoints.openai.api_server",
+        "VLLM::EngineCore",
+        "scripts/oix-worker",
+        "scripts/oix-vmm",
+    )
+    killed: list[int] = []
+    for proc_dir in Path("/proc").iterdir():
+        if not proc_dir.name.isdigit():
+            continue
+        pid = int(proc_dir.name)
+        if pid == my_pid or pid <= 1:
+            continue
+        try:
+            cmd = (proc_dir / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+        except Exception:
+            continue
+        if any(pat in cmd for pat in patterns):
+            try:
+                os.kill(pid, signal.SIGTERM)
+                killed.append(pid)
+            except Exception:
+                pass
+    if killed:
+        print(f"[oix-dual-pool] sent SIGTERM to {len(killed)} stale procs: {killed[:12]}", flush=True)
+        time.sleep(3.0)
+        for pid in killed:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except Exception:
+                pass
+        time.sleep(1.5)
+
+
 def _spawn_vmm(oix_root: Path, python_bin: str, sock: Path, numa_node: int, log_file: Path) -> subprocess.Popen:
     env = dict(os.environ)
     env["PYTHONPATH"] = f"{oix_root / 'src'}:{env.get('PYTHONPATH', '')}".rstrip(":")
     sock.unlink(missing_ok=True)
     cmd = [*_numactl_prefix(numa_node), python_bin, str(oix_root / "scripts" / "oix-vmm"), "serve", "--socket", str(sock)]
     lf = log_file.open("ab")
-    return subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT)
+    return subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
 
 
 def _spawn_pool_worker(
@@ -70,7 +107,7 @@ def _spawn_pool_worker(
     if escalate_to_pool:
         cmd.extend(["--escalate-to-pool", escalate_to_pool, "--escalate-min-speedup", str(escalate_min_speedup)])
     lf = log_file.open("ab")
-    return subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT)
+    return subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
 
 
 def main() -> int:
@@ -105,6 +142,7 @@ def main() -> int:
     signal.signal(signal.SIGINT, _handle_sig)
 
     try:
+        _cleanup_stale_node_procs()
         if a.enable_vmm:
             print(f"[oix-dual-pool] starting slow VMM ({a.slow_vmm_sock}) on NUMA={a.slow_numa}", flush=True)
             procs["vmm_slow"] = _spawn_vmm(oix_root, a.python_bin, a.slow_vmm_sock, a.slow_numa, log_dir / "vmm_slow.log")
@@ -169,17 +207,23 @@ def main() -> int:
     finally:
         for p in procs.values():
             try:
-                p.terminate()
+                os.killpg(p.pid, signal.SIGTERM)
             except Exception:
-                pass
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
         for p in procs.values():
             try:
                 p.wait(timeout=8.0)
             except Exception:
                 try:
-                    p.kill()
+                    os.killpg(p.pid, signal.SIGKILL)
                 except Exception:
-                    pass
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
     return 0
 
 
