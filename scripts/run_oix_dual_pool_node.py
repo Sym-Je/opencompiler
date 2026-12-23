@@ -85,6 +85,38 @@ def _cleanup_stale_node_procs() -> None:
             )
 
 
+def _ensure_local_model_staged(src_dir: Path, dst_dir: Path) -> None:
+    """Self-heal local NVMe model staging after pod restarts so /tmp/DeepSeek-V4.1-Flash-1214 is always ready."""
+    if not src_dir.is_dir():
+        return
+    src_shards = sorted(src_dir.glob("*.safetensors"))
+    dst_shards = sorted(dst_dir.glob("*.safetensors")) if dst_dir.is_dir() else []
+    if (dst_dir / "config.json").is_file() and len(dst_shards) == len(src_shards) and len(src_shards) > 0:
+        if all(
+            (dst_dir / s.name).is_file() and (dst_dir / s.name).stat().st_size == s.stat().st_size
+            for s in src_shards
+        ):
+            print(f"[oix-dual-pool] local NVMe model already staged ({len(dst_shards)} shards) at {dst_dir}", flush=True)
+            return
+    print(f"[oix-dual-pool] staging {src_dir} -> {dst_dir} ({len(src_shards)} shards) ...", flush=True)
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    files = [p for p in src_dir.iterdir() if p.is_file()]
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _copy_one(src: Path) -> None:
+        dst = dst_dir / src.name
+        if dst.is_file() and dst.stat().st_size == src.stat().st_size:
+            return
+        tmp = dst_dir / f".{src.name}.tmp"
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        list(ex.map(_copy_one, files))
+    print(f"[oix-dual-pool] staged {len(files)} files to {dst_dir} in {time.time() - t0:.1f}s", flush=True)
+
+
 def _spawn_vmm(oix_root: Path, python_bin: str, sock: Path, numa_node: int, log_file: Path) -> subprocess.Popen:
     env = dict(os.environ)
     env["PYTHONPATH"] = f"{oix_root / 'src'}:{env.get('PYTHONPATH', '')}".rstrip(":")
@@ -172,6 +204,10 @@ def main() -> int:
 
     try:
         _cleanup_stale_node_procs()
+        _ensure_local_model_staged(
+            Path("/gpfs/shared_data/DeepSeek-V4.1-Flash-1214"),
+            Path("/tmp/DeepSeek-V4.1-Flash-1214"),
+        )
         slow_vmm_sock: Path | None = a.slow_vmm_sock if a.enable_vmm else None
         fast_vmm_sock: Path | None = a.fast_vmm_sock if a.enable_vmm else None
         if a.enable_vmm:
