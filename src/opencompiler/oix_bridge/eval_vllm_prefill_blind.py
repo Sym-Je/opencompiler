@@ -93,6 +93,279 @@ def _post_worker_rpc(rpc_url: str, payload: dict[str, Any], timeout_s: float = 6
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _scrape_spec_decode_counters(base_url: str) -> dict[str, Any]:
+    """Read vLLM Prometheus `/metrics` DSpark/SpecDecode counters aggregated across all DP engines."""
+    url = base_url.rstrip("/")
+    if url.endswith("/v1"):
+        url = url[:-3]
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    totals: dict[str, float] = {
+        "drafts": 0.0,
+        "draft_tokens": 0.0,
+        "accepted_tokens": 0.0,
+        "verified_tokens": 0.0,
+    }
+    acc_pos: dict[int, float] = {}
+    draft_pos: dict[int, float] = {}
+    found_any = False
+    try:
+        with opener.open(f"{url}/metrics", timeout=5.0) as resp:
+            txt = resp.read().decode("utf-8", errors="ignore")
+        for line in txt.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            m_val = re.search(r"\s([0-9eE.+\-]+)$", s)
+            if not m_val:
+                continue
+            val = float(m_val.group(1))
+            if s.startswith("vllm:spec_decode_num_drafts_total"):
+                totals["drafts"] += val
+                found_any = True
+            elif s.startswith("vllm:spec_decode_num_draft_tokens_total"):
+                totals["draft_tokens"] += val
+                found_any = True
+            elif s.startswith("vllm:spec_decode_num_accepted_tokens_total"):
+                totals["accepted_tokens"] += val
+                found_any = True
+            elif s.startswith("vllm:spec_decode_num_verified_tokens_total"):
+                totals["verified_tokens"] += val
+                found_any = True
+            elif s.startswith("vllm:spec_decode_num_accepted_tokens_per_pos_total"):
+                mp = re.search(r'position="(\d+)"', s)
+                if mp:
+                    p = int(mp.group(1))
+                    acc_pos[p] = acc_pos.get(p, 0.0) + val
+                    found_any = True
+            elif s.startswith("vllm:spec_decode_num_draft_tokens_per_pos_total"):
+                mp = re.search(r'position="(\d+)"', s)
+                if mp:
+                    p = int(mp.group(1))
+                    draft_pos[p] = draft_pos.get(p, 0.0) + val
+                    found_any = True
+    except Exception:
+        pass
+    return {"found": found_any, "totals": totals, "acc_pos": acc_pos, "draft_pos": draft_pos}
+
+
+def _spec_decode_untouched_vs_base(engine_root: Path | None, exp_dir: Path | None) -> bool:
+    """Return True only if `spec_decode/` has zero diff vs experiment base commit (safe to anchor DSpark ref)."""
+    if engine_root is None or not engine_root.is_dir():
+        return True
+    base_sha = ""
+    if exp_dir is not None and (exp_dir / "exp_config.json").is_file():
+        try:
+            base_sha = str(json.loads((exp_dir / "exp_config.json").read_text(encoding="utf-8")).get("base_commit_sha") or "")
+        except Exception:
+            base_sha = ""
+    if not base_sha or not (engine_root / ".git").exists():
+        return True
+    try:
+        import subprocess
+        out = subprocess.check_output(
+            ["git", "-C", str(engine_root), "diff", "--name-only", base_sha, "HEAD", "--", "vllm/v1/worker/gpu/spec_decode"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=10.0,
+        ).strip()
+        return len(out) == 0
+    except Exception:
+        return True
+
+
+def audit_dspark_prefill_skip_cheat(engine_root: Path | None) -> dict[str, Any]:
+    """Fail-closed static audit banning PD-unsafe DSpark prefill KV skip shortcuts.
+
+    In production PD-disaggregated MaaS serving, Prefill workers MUST always populate DSpark
+    context KV & draft hidden states for downstream Decode workers. Shortcuts that skip
+    DSpark context KV when `max_tokens <= 1` or `kv_transfer_config is None` cheat local
+    prefill benchmarks and silently destroy online Decode `acc_len`.
+    """
+    if engine_root is None or not engine_root.is_dir():
+        return {"ok": True, "checked": False, "violations": []}
+    spec_dir = engine_root / "vllm" / "v1" / "worker" / "gpu" / "spec_decode"
+    if not spec_dir.is_dir():
+        return {"ok": True, "checked": False, "violations": []}
+    banned_patterns = (
+        (r"_req_no_decode", "max_tokens<=1 no-decode skip flag in spec_decode"),
+        (r"max_tokens\s*<=\s*1", "max_tokens<=1 conditional skip in spec_decode"),
+        (r"kv_transfer_config\s+is\s+None", "kv_transfer_config is None bypass in spec_decode"),
+    )
+    violations: list[str] = []
+    for py_file in sorted(spec_dir.rglob("*.py")):
+        try:
+            text = py_file.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        rel = str(py_file.relative_to(engine_root))
+        for pat, desc in banned_patterns:
+            if re.search(pat, text):
+                violations.append(f"{rel}: {desc} (matched /{pat}/)")
+    return {
+        "ok": len(violations) == 0,
+        "checked": True,
+        "violations": violations,
+        "reason": ("dspark_prefill_kv_skip_banned: " + "; ".join(violations)) if violations else "",
+    }
+
+
+def verify_dspark_spec_fidelity(
+    inf_url: str,
+    *,
+    slicer: BlindPromptSlicer,
+    ref_path: Path,
+    is_fast_pool: bool = False,
+    allow_anchor: bool = True,
+    min_abs_acc_len: float = 2.30,
+    max_acc_len_drop: float = 0.18,
+    max_rel_drop: float = 0.05,
+    max_pos0_drop: float = 0.06,
+    timeout_s: float = 180.0,
+) -> dict[str, Any]:
+    """Layer-4 DSpark Speculative Integrity Gate (prevents P0 silent Decode acc_len collapse).
+
+    Runs deterministic multi-step Prefill->Decode probes across three regimes:
+      1. Short multi-step decode (2 prompts x 48 tok Fast / 4 prompts x 64 tok Slow);
+      2. Long cold prefill (4K Fast / 18K Slow crossing chunked prefill & sparse indexer) -> 32-tok decode;
+      3. Long cached prefix (8K Fast / 48K Slow warmed with max_tokens=1) + suffix -> 32-tok decode.
+    Measures exact Prometheus DSpark acceptance length (`acc_len`) & per-position acceptance rate
+    and fails closed if DSpark is bypassed, collapses below `min_abs_acc_len`, or regresses vs baseline.
+    """
+    short_prompts = list(GOLDEN_ACCURACY_PROMPTS[: (2 if is_fast_pool else 4)])
+    short_max_tok = 48 if is_fast_pool else 64
+    cold_tok = 4096 if is_fast_pool else 18432
+    pfx_tok = 8192 if is_fast_pool else 49152
+    suf_tok = 512 if is_fast_pool else 1024
+
+    cold_prompt = "[oix-dspark-cold-00] " + slicer.slice_text(0, target_tokens=cold_tok, offset_tokens=64)
+    shared_pfx = "[oix-dspark-pfx-00] " + slicer.slice_text(1, target_tokens=pfx_tok, offset_tokens=192)
+    cached_prompt = (
+        shared_pfx
+        + " [oix-dspark-suf-00] "
+        + slicer.slice_text(2, target_tokens=suf_tok, offset_tokens=384)
+        + "\nSummarize the key technical details above concisely:\n"
+    )
+
+    # Warm the shared prefix with a prefill-only request (tests max_tokens=1 -> multi-step decode KV handoff!)
+    _fire_sync_batch(inf_url, [shared_pfx], max_tokens=1, timeout_s=timeout_s)
+
+    before = _scrape_spec_decode_counters(inf_url)
+    r_short = run_http_open_loop_bench(
+        inf_url, short_prompts, max_tokens=short_max_tok, concurrency=1, temperature=0.0, timeout_s=timeout_s
+    )
+    r_long = run_http_open_loop_bench(
+        inf_url,
+        [cold_prompt + "\nContinue concisely:\n", cached_prompt],
+        max_tokens=32,
+        concurrency=1,
+        temperature=0.0,
+        timeout_s=timeout_s,
+    )
+    after = _scrape_spec_decode_counters(inf_url)
+
+    if not (r_short.get("ok") and r_long.get("ok")):
+        return {
+            "ok": False,
+            "reason": "dspark_multistep_probe_http_failed",
+            "short_ok": bool(r_short.get("ok")),
+            "long_ok": bool(r_long.get("ok")),
+        }
+    if not after.get("found"):
+        return {
+            "ok": False,
+            "reason": "dspark_prometheus_metrics_missing",
+        }
+
+    b_tot = before["totals"]
+    a_tot = after["totals"]
+    d_drafts = max(0.0, a_tot["drafts"] - b_tot["drafts"])
+    d_draft_toks = max(0.0, a_tot["draft_tokens"] - b_tot["draft_tokens"])
+    d_acc_toks = max(0.0, a_tot["accepted_tokens"] - b_tot["accepted_tokens"])
+
+    if d_drafts < 5.0 or d_draft_toks <= 0.0:
+        return {
+            "ok": False,
+            "reason": f"dspark_no_drafts_executed (delta_drafts={d_drafts})",
+            "delta_drafts": d_drafts,
+            "delta_draft_tokens": d_draft_toks,
+            "delta_accepted_tokens": d_acc_toks,
+        }
+
+    mean_acc_len = 1.0 + (d_acc_toks / d_drafts)
+    draft_acc_rate = d_acc_toks / d_draft_toks
+    per_pos: list[float] = []
+    for p in sorted(set(after["draft_pos"].keys()) | set(after["acc_pos"].keys())):
+        dp = max(0.0, after["draft_pos"].get(p, 0.0) - before["draft_pos"].get(p, 0.0))
+        ap = max(0.0, after["acc_pos"].get(p, 0.0) - before["acc_pos"].get(p, 0.0))
+        per_pos.append(round(ap / dp, 4) if dp > 0 else 0.0)
+    pos0_rate = per_pos[0] if per_pos else 0.0
+
+    cur = {
+        "cold_tokens": cold_tok,
+        "cached_prefix_tokens": pfx_tok,
+        "delta_drafts": round(d_drafts, 1),
+        "delta_draft_tokens": round(d_draft_toks, 1),
+        "delta_accepted_tokens": round(d_acc_toks, 1),
+        "mean_acc_len": round(mean_acc_len, 4),
+        "draft_acc_rate": round(draft_acc_rate, 4),
+        "per_pos_acc": per_pos,
+        "pos0_rate": round(pos0_rate, 4),
+    }
+
+    if mean_acc_len < min_abs_acc_len:
+        return {
+            "ok": False,
+            "reason": f"dspark_acc_len_collapsed ({mean_acc_len:.3f} < floor {min_abs_acc_len:.2f})",
+            "current": cur,
+        }
+
+    if not ref_path.is_file():
+        if allow_anchor:
+            atomic_write_json(ref_path, cur)
+            return {
+                "ok": True,
+                "anchored": True,
+                "current": cur,
+                "reference": cur,
+                "delta_acc_len": 0.0,
+                "delta_pos0_rate": 0.0,
+            }
+        return {
+            "ok": True,
+            "anchored": False,
+            "note": "unanchored_spec_decode_modified_passed_abs_floor",
+            "current": cur,
+        }
+
+    ref = json.loads(ref_path.read_text(encoding="utf-8"))
+    ref_acc = float(ref.get("mean_acc_len", mean_acc_len))
+    ref_p0 = float(ref.get("pos0_rate", pos0_rate))
+    allowed_drop = max(float(max_acc_len_drop), float(max_rel_drop) * ref_acc)
+    acc_drop = ref_acc - mean_acc_len
+    p0_drop = ref_p0 - pos0_rate
+    ok = (acc_drop <= allowed_drop) and (p0_drop <= float(max_pos0_drop))
+    reason = ""
+    if acc_drop > allowed_drop:
+        reason = (
+            f"dspark_acc_len_regressed (cand={mean_acc_len:.3f} vs ref={ref_acc:.3f}, "
+            f"drop={acc_drop:.3f} > allowed {allowed_drop:.3f})"
+        )
+    elif p0_drop > float(max_pos0_drop):
+        reason = (
+            f"dspark_pos0_acc_regressed (cand={pos0_rate:.3f} vs ref={ref_p0:.3f}, "
+            f"drop={p0_drop:.3f} > allowed {max_pos0_drop:.3f})"
+        )
+    return {
+        "ok": ok,
+        "anchored": False,
+        "reason": reason,
+        "current": cur,
+        "reference": ref,
+        "delta_acc_len": round(mean_acc_len - ref_acc, 4),
+        "delta_pos0_rate": round(pos0_rate - ref_p0, 4),
+    }
+
+
 def _scrape_prefix_cache_counters(base_url: str) -> dict[str, float]:
     """Read vLLM Prometheus `/metrics` prefix cache hit/query totals (returns {} if unavailable)."""
     url = base_url.rstrip("/")
@@ -618,6 +891,39 @@ def main() -> int:
                 max_delta_nll=float(launch_cfg.get("kv_verify_max_delta_nll", 0.15)),
             )
 
+        # 2c. Layer-4 DSpark Speculative Fidelity & PD Anti-Skip Gate (prevents silent Decode acc_len collapse)
+        engine_root: Path | None = None
+        local_py = os.environ.get("OIX_LOCAL_SGLANG_PYTHON", "").strip()
+        if local_py and Path(local_py).is_dir():
+            engine_root = Path(local_py)
+        elif exp_dir is not None:
+            cand_runner = exp_dir / "worktrees" / (f"_gpu_eval_runner_{eval_pool}" if eval_pool in ("fast", "slow") else "_gpu_eval_runner")
+            if cand_runner.is_dir():
+                engine_root = cand_runner
+        dspark_static_audit = audit_dspark_prefill_skip_cheat(engine_root)
+        dspark_spec_gate: dict[str, Any] = {"ok": True, "skipped": True, "pool": eval_pool}
+        has_spec_cfg = bool(launch_cfg.get("speculative_config"))
+        if has_spec_cfg and not a.quick_smoke and bool(launch_cfg.get("enable_dspark_spec_verify", True)):
+            dspark_ref_file = (
+                (exp_dir / "artifacts" / f"dspark_spec_ref_{eval_pool}.json")
+                if exp_dir is not None
+                else (cand_art_dir / f"dspark_spec_ref_{eval_pool}.json")
+            )
+            dspark_spec_gate = verify_dspark_spec_fidelity(
+                inf_url,
+                slicer=slicer,
+                ref_path=dspark_ref_file,
+                is_fast_pool=is_fast_pool,
+                allow_anchor=bool(
+                    dspark_static_audit.get("ok", True)
+                    and _spec_decode_untouched_vs_base(engine_root, exp_dir)
+                ),
+                min_abs_acc_len=float(launch_cfg.get("dspark_min_abs_acc_len", 2.30)),
+                max_acc_len_drop=float(launch_cfg.get("dspark_max_acc_len_drop", 0.18)),
+                max_rel_drop=float(launch_cfg.get("dspark_max_rel_drop", 0.05)),
+                max_pos0_drop=float(launch_cfg.get("dspark_max_pos0_drop", 0.06)),
+            )
+
         regimes = list(launch_cfg.get("prefill_regimes") or DEFAULT_MAAS_PREFILL_REGIMES)
         if a.quick_smoke:
             regimes = [
@@ -696,6 +1002,8 @@ def main() -> int:
         overall_ok = bool(
             acc_gate.get("ok", False)
             and long_ctx_kv_gate.get("ok", False)
+            and dspark_static_audit.get("ok", False)
+            and dspark_spec_gate.get("ok", False)
             and matrix_res.get("ok", False)
             and cv_gate_ok
             and r4_hit_ok
@@ -706,6 +1014,10 @@ def main() -> int:
             fail_reasons.append("golden_sequence_accuracy_failed")
         if not long_ctx_kv_gate.get("ok", False):
             fail_reasons.append(str(long_ctx_kv_gate.get("reason") or "long_ctx_kv_fidelity_failed"))
+        if not dspark_static_audit.get("ok", False):
+            fail_reasons.append(str(dspark_static_audit.get("reason") or "dspark_prefill_kv_skip_banned"))
+        if not dspark_spec_gate.get("ok", False):
+            fail_reasons.append(str(dspark_spec_gate.get("reason") or "dspark_spec_fidelity_failed"))
         if not matrix_res.get("ok", False):
             fail_reasons.append("blind_prefill_matrix_failed")
         if not cv_gate_ok:
@@ -727,6 +1039,8 @@ def main() -> int:
                 "sequence_gate": acc_gate,
                 "teacher_forcing": tf_probe,
                 "long_ctx_kv_fidelity": long_ctx_kv_gate,
+                "dspark_static_audit": dspark_static_audit,
+                "dspark_spec_fidelity": dspark_spec_gate,
                 "r4_prefix_hit_ok": r4_hit_ok,
             },
             "metrics": {

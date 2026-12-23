@@ -12,8 +12,10 @@ from unittest import mock
 from opencompiler.oix_bridge.eval_vllm_prefill_blind import (
     BlindPromptSlicer,
     DEFAULT_MAAS_PREFILL_REGIMES,
+    audit_dspark_prefill_skip_cheat,
     build_blind_eval_plan,
     evaluate_blind_prefill_matrix,
+    verify_dspark_spec_fidelity,
     verify_long_context_kv_fidelity,
 )
 from opencompiler.oix_bridge.orchestrator import _read_oix_progress, build_oix_lane_prompt, run_oix_campaign
@@ -205,6 +207,66 @@ class TestOixBridge(unittest.TestCase):
             self.assertEqual(prog["pools"]["fast"]["best_cand_id"], "f1")
             self.assertEqual(prog["pools"]["slow"]["best_cand_id"], "s1")
             self.assertEqual(prog["best_cand_id"], "s1")
+
+    def test_dspark_spec_fidelity_and_anti_skip_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            spec_dir = root / "vllm" / "v1" / "worker" / "gpu" / "spec_decode" / "dflash"
+            spec_dir.mkdir(parents=True)
+            spec_file = spec_dir / "speculator.py"
+            spec_file.write_text("def propose():\n    return precompute_context_kv()\n", encoding="utf-8")
+            clean = audit_dspark_prefill_skip_cheat(root)
+            self.assertTrue(clean["ok"])
+
+            # Inject PD-unsafe max_tokens <= 1 skip shortcut -> MUST fail closed
+            spec_file.write_text(
+                "if params.max_tokens <= 1 and self.vllm_config.kv_transfer_config is None:\n    return draft\n",
+                encoding="utf-8",
+            )
+            bad = audit_dspark_prefill_skip_cheat(root)
+            self.assertFalse(bad["ok"])
+            self.assertIn("dspark_prefill_kv_skip_banned", bad["reason"])
+
+            # Runtime Prometheus acc_len gate: anchor at 3.50 -> pass at 3.45 -> fail closed at 2.20 collapse
+            ref_path = root / "dspark_spec_ref_slow.json"
+            slicer = BlindPromptSlicer(["alpha beta gamma delta epsilon zeta eta theta " * 200])
+            snaps = iter([
+                # Run 1 (anchor): delta drafts=40, draft_tokens=200, accepted=100 -> acc_len = 1 + 100/40 = 3.50
+                {"found": True, "totals": {"drafts": 0.0, "draft_tokens": 0.0, "accepted_tokens": 0.0, "verified_tokens": 0.0}, "acc_pos": {0: 0.0}, "draft_pos": {0: 0.0}},
+                {"found": True, "totals": {"drafts": 40.0, "draft_tokens": 200.0, "accepted_tokens": 100.0, "verified_tokens": 200.0}, "acc_pos": {0: 32.0}, "draft_pos": {0: 40.0}},
+                # Run 2 (clean pass): delta drafts=40, accepted=98 -> acc_len = 3.45, pos0 = 0.775
+                {"found": True, "totals": {"drafts": 40.0, "draft_tokens": 200.0, "accepted_tokens": 100.0, "verified_tokens": 200.0}, "acc_pos": {0: 32.0}, "draft_pos": {0: 40.0}},
+                {"found": True, "totals": {"drafts": 80.0, "draft_tokens": 400.0, "accepted_tokens": 198.0, "verified_tokens": 400.0}, "acc_pos": {0: 63.0}, "draft_pos": {0: 80.0}},
+                # Run 3 (P0 collapse: acc_len drops to 2.20 like live MaaS bug!)
+                {"found": True, "totals": {"drafts": 80.0, "draft_tokens": 400.0, "accepted_tokens": 198.0, "verified_tokens": 400.0}, "acc_pos": {0: 63.0}, "draft_pos": {0: 80.0}},
+                {"found": True, "totals": {"drafts": 120.0, "draft_tokens": 600.0, "accepted_tokens": 246.0, "verified_tokens": 600.0}, "acc_pos": {0: 80.0}, "draft_pos": {0: 120.0}},
+            ])
+            with (
+                mock.patch(
+                    "opencompiler.oix_bridge.eval_vllm_prefill_blind._fire_sync_batch",
+                    return_value={"ok": True, "wall_ms": 20.0, "ttft_p50_ms": 20.0, "ttft_max_ms": 20.0, "completed": 1, "total": 1, "prompt_tokens": 512},
+                ),
+                mock.patch(
+                    "opencompiler.oix_bridge.eval_vllm_prefill_blind.run_http_open_loop_bench",
+                    return_value={"ok": True, "outputs": ["ok"]},
+                ),
+                mock.patch(
+                    "opencompiler.oix_bridge.eval_vllm_prefill_blind._scrape_spec_decode_counters",
+                    side_effect=lambda *_a, **_kw: next(snaps),
+                ),
+            ):
+                g1 = verify_dspark_spec_fidelity("http://127.0.0.1:8000", slicer=slicer, ref_path=ref_path, is_fast_pool=True)
+                self.assertTrue(g1["ok"])
+                self.assertTrue(g1["anchored"])
+                self.assertAlmostEqual(g1["current"]["mean_acc_len"], 3.5, places=3)
+
+                g2 = verify_dspark_spec_fidelity("http://127.0.0.1:8000", slicer=slicer, ref_path=ref_path, is_fast_pool=True)
+                self.assertTrue(g2["ok"])
+                self.assertFalse(g2["anchored"])
+
+                g3 = verify_dspark_spec_fidelity("http://127.0.0.1:8000", slicer=slicer, ref_path=ref_path, is_fast_pool=True)
+                self.assertFalse(g3["ok"])
+                self.assertIn("dspark_acc_len", g3["reason"])
 
 
 if __name__ == "__main__":
