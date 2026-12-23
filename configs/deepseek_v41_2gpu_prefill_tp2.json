@@ -1,8 +1,8 @@
 {
   "target": "DeepSeek-V4.1-Flash-1214-2GPU-Prefill-TP2",
   "model_path": "/gpfs/shared_data/DeepSeek-V4.1-Flash-1214",
-  "hardware": "2xB300-Fast (GPU 0,1) + 2xB300-Slow (GPU 2,3) co-located in 4xB300 pod (TP=2, Engram CPU offload)",
-  "tiers": ["fast", "slow"],
+  "hardware": "2xB300 (GPU 0,1, NUMA-0 isolated inside 4xB300 pod; TP=2, Engram CPU offload)",
+  "tiers": ["fast"],
   "parallelism": {
     "gpus": 2,
     "tp_size": 2,
@@ -21,7 +21,13 @@
     "mode": "prefill",
     "skip_decode_timing": true,
     "decode_min_speedup": 0.0,
-    "context_len": 4096
+    "context_len": 4096,
+    "prefill_regimes": [
+      {"bs": 2, "tokens": 1291},
+      {"bs": 4, "tokens": 3573},
+      {"bs": 8, "tokens": 4877}
+    ],
+    "prefill_length_jitter": 63
   },
   "sglang_source_root": "/gpfs/users/jixinpeng/opencompiler/runtime/sglang_src",
   "campaign_name": "deepseek_v41_2gpu_prefill_tp2"

@@ -122,7 +122,7 @@ def main() -> int:
         # On dual-socket nodes running co-located Fast + Slow tiers, pin each tier to its own
         # CPU socket and preferred NUMA memory node so host-RAM allocations (e.g. CPU-offloaded
         # tables with MADV_HUGEPAGE) and CPU scheduling never contend across tiers.
-        if len(tiers) > 1 and len(numa_nodes) >= len(tiers):
+        if len(numa_nodes) >= 1:
             node_id = numa_nodes[tier_idx % len(numa_nodes)]
             cmd.extend(["numactl", f"--cpunodebind={node_id}", f"--preferred={node_id}"])
         cmd.extend([

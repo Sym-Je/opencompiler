@@ -190,16 +190,38 @@ class SGLangEngineBackend(EngineBackendAdapter):
     def equalize_prefill_prompts(self, prompts: list[str], *, target_tokens: int = 4096) -> list[str]:
         """Truncate unique prompts to identical token count via the resident tokenizer so
         cold-cache Prefill arms have deterministic per-rank load under DP-Attention."""
+        return self.slice_prefill_prompts(prompts, target_tokens=target_tokens, offset_tokens=0)
+
+    def slice_prefill_prompts(
+        self, prompts: list[str], *, target_tokens: int = 4096, offset_tokens: int = 0
+    ) -> list[str]:
+        """Slice unique prompts to an exact (possibly unaligned) token count from `offset_tokens`
+        using cached tokenization for sub-millisecond multi-batch blind prefill generation."""
         tok = getattr(getattr(self.engine, "tokenizer_manager", None), "tokenizer", None)
         if tok is None or not prompts:
             return list(prompts)
         try:
-            encoded = [tok.encode(p, add_special_tokens=False) for p in prompts]
-            if not encoded:
-                return list(prompts)
-            min_len = min(len(ids) for ids in encoded)
-            tgt = max(64, min(int(target_tokens), min_len))
-            return [tok.decode(ids[:tgt], skip_special_tokens=True) for ids in encoded]
+            cache: dict[str, list[int]] = getattr(self, "_tokenized_doc_cache", {})
+            if not hasattr(self, "_tokenized_doc_cache"):
+                self._tokenized_doc_cache = cache
+            tgt = max(64, int(target_tokens))
+            off = max(0, int(offset_tokens))
+            out: list[str] = []
+            for p in prompts:
+                ids = cache.get(p)
+                if ids is None:
+                    ids = tok.encode(p, add_special_tokens=False)
+                    cache[p] = ids
+                if not ids:
+                    out.append(p)
+                    continue
+                if len(ids) >= off + tgt:
+                    window = ids[off : off + tgt]
+                else:
+                    rep = ((off + tgt) // len(ids)) + 2
+                    window = (ids * rep)[off : off + tgt]
+                out.append(tok.decode(window, skip_special_tokens=True))
+            return out
         except Exception:
             return list(prompts)
 

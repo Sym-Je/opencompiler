@@ -168,11 +168,18 @@ def run_campaign(
                 obj_desc = f"Maximize joint serving score Prefill^{w} * Decode^(1-{w}) across batch sizes {obj_bs or 'cohort'} (use `profile_candidate` with `phase='prefill'` and `phase='decode'` + `batch_size`)."
             elif obj_mode == "prefill":
                 if obj.get("skip_decode_timing", True):
+                    reg_note = (
+                        " GeoMean across blind multi-batch unaligned variable-length regimes "
+                        "(with hidden per-eval & per-rep token jitter so exact-M lazy graphs get 0% hit rate; "
+                        "optimize for arbitrary MaaS shapes & canonical full chunks)."
+                        if obj.get("prefill_regimes")
+                        else ""
+                    )
                     obj_desc = (
                         "Maximize pure cold-cache Prefill (`extend`) speedup on a PD-disaggregated Prefill instance "
                         "(paired A-B-A cold prefill timing; Decode timing skipped; STRICT PD KV-Pool Contract: NEVER change "
-                        "KV cache page layout/size/quant format — verified via cold+cached-prefix KV preservation gate); "
-                        "use `profile_candidate` with `phase='prefill'`."
+                        "KV cache page layout/size/quant format — verified via cold+cached-prefix KV preservation gate);"
+                        f"{reg_note} use `profile_candidate` with `phase='prefill'`."
                     )
                 else:
                     obj_desc = f"Maximize cold-cache Prefill (`extend`) speedup (Decode >= {obj.get('decode_min_speedup', 0.95)}x); use `profile_candidate` with `phase='prefill'`."

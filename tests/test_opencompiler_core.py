@@ -1002,6 +1002,87 @@ class TestOpenCompilerCore(unittest.TestCase):
             self.assertTrue(len(plan["pd_disaggregated"]["decode_topk"]) >= 2)
             self.assertTrue(all(x["gpus"] == 2 for x in plan["pd_disaggregated"]["prefill_topk"]))
 
+    def test_v35_multibatch_unaligned_blind_prefill_matrix(self) -> None:
+        from opencompiler.engine.worker_server import PersistentTierWorker
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            mb = MockEngineBackend(tier="fast")
+            mb.dp_size = 2
+            mb.enable_dp_attention = True
+            seen_calls: list[tuple[str, int, int]] = []
+            orig_sample = mb.run_workload_sample
+
+            def _blind_sample(prompts, *, max_new_tokens=32, collect_logits=False):
+                out = orig_sample(prompts, max_new_tokens=max_new_tokens, collect_logits=collect_logits)
+                if not collect_logits:
+                    bs = len(prompts)
+                    plen = len(prompts[0]) if prompts else 0
+                    seen_calls.append((mb.active_candidate, bs, plen))
+                    # Regime-specific speedups: B2=2.0x, B4=1.5x, B8=1.25x -> exact GeoMean = (2*1.5*1.25)^(1/3)
+                    base_map = {2: 0.06, 4: 0.18, 8: 0.45}
+                    sp_map = {2: 2.0, 4: 1.5, 8: 1.25}
+                    base_s = base_map.get(bs, 0.20)
+                    ext_s = base_s / sp_map.get(bs, 1.0) if mb.active_candidate != "baseline" else base_s
+                    out["gpu_buckets"] = {f"extend/{bs}/{plen}": {"n": 1, "total_s": ext_s, "mean_ms": ext_s * 1000.0}}
+                return out
+
+            mb.run_workload_sample = _blind_sample  # type: ignore[method-assign]
+            worker = PersistentTierWorker(
+                tdp / "rt",
+                "fast",
+                mb,
+                ["doc-alpha-" * 500, "doc-beta-" * 500, "doc-gamma-" * 500, "doc-delta-" * 500],
+                repetitions=3,
+                objective={
+                    "mode": "prefill",
+                    "skip_decode_timing": True,
+                    "prefill_regimes": [
+                        {"bs": 2, "tokens": 1291},
+                        {"bs": 4, "tokens": 3573},
+                        {"bs": 8, "tokens": 4877},
+                    ],
+                    "prefill_length_jitter": 63,
+                },
+            )
+            bundle = tdp / "cand_blind"
+            bundle.mkdir()
+            (bundle / "forward.py").write_text(
+                "def build(ctx):\n"
+                "    class _C:\n"
+                "        def forward(self, *a, **kw):\n"
+                "            return ctx.baseline_forward(*a, **kw)\n"
+                "    return _C()\n",
+                encoding="utf-8",
+            )
+            ok1, res1 = worker.execute_job({"action": "evaluate_candidate", "candidate_id": "c-b1", "bundle_dir": str(bundle)})
+            self.assertTrue(ok1, res1)
+            expected_geo = (2.0 * 1.5 * 1.25) ** (1.0 / 3.0)
+            self.assertAlmostEqual(res1["speedup"], expected_geo, places=2)
+            self.assertTrue(res1["diagnostics"]["candidate"]["blind_multibatch_unaligned"])
+            self.assertEqual(set(res1["diagnostics"]["candidate"]["prefill_regimes_ms"].keys()), {"B2_R0", "B4_R1", "B8_R2"})
+
+            # Verify exact A-B-A pairing: b0, cand, b1 saw identical (bs, plen) sequences,
+            # while consecutive reps within an arm saw strictly distinct unaligned lengths!
+            # Slice the last 36 calls (excluding one-time _ensure_engine_warmed_up calls).
+            self.assertGreaterEqual(len(seen_calls), 36)
+            eval1_calls = list(seen_calls)[-36:]
+            arm_b0 = [(bs, pl) for _, bs, pl in eval1_calls[:12]]
+            arm_c = [(bs, pl) for _, bs, pl in eval1_calls[12:24]]
+            arm_b1 = [(bs, pl) for _, bs, pl in eval1_calls[24:36]]
+            self.assertEqual(arm_b0, arm_c)
+            self.assertEqual(arm_b0, arm_b1)
+            # Within b0, regime 0 (BS=2) lengths across warmup, rep1, rep2, rep3 are all distinct!
+            r0_lens = [arm_b0[i * 3][1] for i in range(4)]
+            self.assertEqual(len(set(r0_lens)), 4)
+
+            # Second eval samples fresh hidden jittered lengths (anti-overfitting across evals)
+            seen_calls.clear()
+            ok2, _ = worker.execute_job({"action": "evaluate_candidate", "candidate_id": "c-b2", "bundle_dir": str(bundle)})
+            self.assertTrue(ok2)
+            arm2_b0 = [(bs, pl) for _, bs, pl in seen_calls[:12]]
+            self.assertNotEqual(arm_b0, arm2_b0)
+
 
 if __name__ == "__main__":
     unittest.main()

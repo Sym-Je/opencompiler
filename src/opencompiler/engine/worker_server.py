@@ -22,6 +22,7 @@ import fcntl
 import inspect
 import math
 import os
+import random
 import socket
 import statistics
 import threading
@@ -59,6 +60,11 @@ def normalize_objective(raw: dict[str, Any] | None = None) -> dict[str, Any]:
     w = max(0.0, min(1.0, w))
     skip_decode = bool(cfg.get("skip_decode_timing", False))
     default_dec_floor = 0.0 if (mode == "prefill" and skip_decode) else (0.95 if mode == "prefill" else 0.90)
+    raw_regimes = cfg.get("prefill_regimes") or []
+    prefill_regimes: list[dict[str, int]] = []
+    for item in raw_regimes:
+        if isinstance(item, dict) and int(item.get("bs", 0)) > 0 and int(item.get("tokens", 0)) >= 64:
+            prefill_regimes.append({"bs": int(item["bs"]), "tokens": int(item["tokens"])})
     return {
         "mode": mode,
         "batch_sizes": list(batch_sizes),
@@ -67,6 +73,8 @@ def normalize_objective(raw: dict[str, Any] | None = None) -> dict[str, Any]:
         "prefill_min_speedup": float(cfg.get("prefill_min_speedup", 0.95 if mode == "decode" else 0.90)),
         "decode_min_speedup": float(cfg.get("decode_min_speedup", default_dec_floor)),
         "skip_decode_timing": skip_decode,
+        "prefill_regimes": prefill_regimes,
+        "prefill_length_jitter": max(0, int(cfg.get("prefill_length_jitter", 0))),
     }
 
 
@@ -148,6 +156,21 @@ class EngineBackendAdapter:
     def equalize_prefill_prompts(self, prompts: list[str], *, target_tokens: int = 4096) -> list[str]:
         return list(prompts)
 
+    def slice_prefill_prompts(
+        self, prompts: list[str], *, target_tokens: int = 4096, offset_tokens: int = 0
+    ) -> list[str]:
+        """Slice unique prompts to an exact (possibly unaligned) token count from `offset_tokens`."""
+        char_len = max(64, int(target_tokens) * 4)
+        char_off = max(0, int(offset_tokens) * 4)
+        out: list[str] = []
+        for p in prompts:
+            if not p:
+                out.append("")
+                continue
+            buf = p * ((char_off + char_len) // max(1, len(p)) + 2)
+            out.append(buf[char_off : char_off + char_len])
+        return out
+
     def collect_multistep_decode_probe(self, prompts: list[str], *, steps: int = 8) -> list[dict[str, Any]]:
         return []
 
@@ -196,8 +219,10 @@ class PersistentTierWorker:
         self._stop = threading.Event()
         self._warmed_up = False
         self._anchor_baseline_ms: float | None = None
+        self._unique_docs_cache: list[str] | None = None
         self._equalized_prefill_docs: list[str] | None = None
         self._prefill_arm_seq: int = 0
+        self._blind_rng = random.Random(int.from_bytes(os.urandom(8), "little"))
         self._cached_ref_probes: dict[str, Any] | None = None
         self._calibrated_hidden_thresholds: dict[str, float] = {"min_cosine": 0.992, "max_rel_l2": 0.18}
         self._calibrated_slow_kv_thresholds: dict[str, Any] | None = None
@@ -281,6 +306,71 @@ class PersistentTierWorker:
             out[int(bs)] = round(statistics.median(ms_vals), 4)
         return out
 
+    def _unique_prefill_docs(self) -> list[str]:
+        if self._unique_docs_cache is None:
+            unique_docs: list[str] = []
+            seen: set[str] = set()
+            for p in self.prompts:
+                if p not in seen:
+                    seen.add(p)
+                    unique_docs.append(p)
+            self._unique_docs_cache = unique_docs or list(self.prompts)
+        return self._unique_docs_cache
+
+    def _sample_prefill_eval_plan(self) -> list[dict[str, int]] | None:
+        """Sample a hidden per-evaluation multi-batch unaligned length plan (paired identically
+        across b0, cand, and b1 within one eval, rotated with random unaligned jitter across
+        evals so exact-M lazy CUDA-graph caches cannot overfit benchmark shapes)."""
+        regimes = self.objective.get("prefill_regimes") or []
+        if not regimes:
+            return None
+        jitter = int(self.objective.get("prefill_length_jitter") or 0)
+        plan: list[dict[str, int]] = []
+        for r in regimes:
+            base_tok = int(r["tokens"])
+            delta = self._blind_rng.randint(-jitter, jitter) if jitter > 0 else 0
+            offset = self._blind_rng.randint(0, 512) if jitter > 0 else 0
+            plan.append({
+                "bs": int(r["bs"]),
+                "base_tokens": base_tok,
+                "eval_tokens": max(64, base_tok + delta),
+                "offset_tokens": offset,
+            })
+        return plan
+
+    def _build_regime_prompts(
+        self,
+        *,
+        bs: int,
+        target_tokens: int,
+        offset_tokens: int,
+        rep_idx: int,
+        reg_idx: int,
+    ) -> list[str]:
+        docs = self._unique_prefill_docs()
+        if not docs:
+            return []
+        dp_size = int(getattr(self.backend, "dp_size", 1) or 1)
+        dpa = bool(getattr(self.backend, "enable_dp_attention", False))
+        seq = self._prefill_arm_seq
+        sliced = self.backend.slice_prefill_prompts(
+            docs, target_tokens=target_tokens, offset_tokens=offset_tokens
+        )
+        if dpa and dp_size > 1:
+            n_groups = max(1, (bs + dp_size - 1) // dp_size)
+            out: list[str] = []
+            idx = 0
+            for g in range(n_groups):
+                doc = sliced[g % len(sliced)]
+                for _ in range(dp_size):
+                    out.append(f"[pf-{seq:06d}-{rep_idx:02d}-{reg_idx}-{idx:02d}] " + doc)
+                    idx += 1
+            return out
+        return [
+            f"[pf-{seq:06d}-{rep_idx:02d}-{reg_idx}-{i:02d}] " + sliced[i % len(sliced)]
+            for i in range(max(1, bs))
+        ]
+
     def _prefill_prompts_for_arm(self, *, rep_idx: int = 0) -> list[str]:
         """Build a cold-cache, DP-symmetric prefill cohort with unique per-request prefixes
         so (a) zero accidental cross-request radix-cache hits occur inside a cold Prefill pass
@@ -292,12 +382,7 @@ class PersistentTierWorker:
         dp_size = int(getattr(self.backend, "dp_size", 1) or 1)
         dpa = bool(getattr(self.backend, "enable_dp_attention", False))
         if self._equalized_prefill_docs is None:
-            unique_docs: list[str] = []
-            seen: set[str] = set()
-            for p in self.prompts:
-                if p not in seen:
-                    seen.add(p)
-                    unique_docs.append(p)
+            unique_docs = self._unique_prefill_docs()
             target_toks = int(self.objective.get("context_len") or 4096)
             self._equalized_prefill_docs = self.backend.equalize_prefill_prompts(
                 unique_docs, target_tokens=target_toks
@@ -316,15 +401,75 @@ class PersistentTierWorker:
             return out
         return [f"[pf-{seq:06d}-{rep_idx:02d}-{i:02d}] " + doc for i, doc in enumerate(docs)]
 
-    def _measure_prefill_arm(self, reps: int = 3) -> tuple[list[float], dict[str, Any]]:
-        """Measure pure cold-cache Prefill (`extend/`) GPU ms across `reps` passes for paired A-B-A timing."""
+    def _measure_prefill_arm(
+        self,
+        reps: int = 3,
+        *,
+        eval_plan: list[dict[str, int]] | None = None,
+    ) -> tuple[list[float], dict[str, Any]]:
+        """Measure pure cold-cache Prefill (`extend/`) GPU ms across `reps` passes for paired A-B-A timing.
+
+        When `eval_plan` specifies multi-batch unaligned regimes, each rep runs all regimes with
+        distinct small per-rep prime offsets (+0/+3/+7/+11/+13 tokens, identical across A-B-A arms)
+        and returns their geometric-mean latency so every regime contributes equal weight and
+        exact-M lazy CUDA-graph caches achieve 0% hit rate on non-canonical shapes.
+        """
         vals: list[float] = []
         last_meta: dict[str, Any] = {}
         self._set_token_lock("off")
         self._prefill_arm_seq += 1
         include_idle = bool(getattr(self.backend, "enable_dp_attention", False) and int(getattr(self.backend, "dp_size", 1) or 1) > 1)
-        # One untimed cold prefill warmup populates any lazy model-owned prefill graphs (e.g. DecoderReplayTail)
-        # cleared during direct_swap so candidate vs baseline prefill timings are 100% apples-to-apples!
+
+        if eval_plan:
+            jitter_enabled = int(self.objective.get("prefill_length_jitter") or 0) > 0
+            rep_offsets = (0, 3, 7, 11, 13, 17, 19) if jitter_enabled else (0, 0, 0, 0, 0, 0, 0)
+            per_regime_samples: dict[str, list[float]] = {}
+            for reg_i, reg in enumerate(eval_plan):
+                wp = self._build_regime_prompts(
+                    bs=reg["bs"],
+                    target_tokens=reg["eval_tokens"] + rep_offsets[0],
+                    offset_tokens=reg["offset_tokens"],
+                    rep_idx=0,
+                    reg_idx=reg_i,
+                )
+                self.backend.flush_cache()
+                self.backend.reset_timing()
+                self.backend.run_workload_sample(wp, max_new_tokens=1, collect_logits=False)
+
+            for rep_i in range(1, max(1, reps) + 1):
+                r_off = rep_offsets[rep_i % len(rep_offsets)]
+                reg_ms: list[float] = []
+                for reg_i, reg in enumerate(eval_plan):
+                    pf_prompts = self._build_regime_prompts(
+                        bs=reg["bs"],
+                        target_tokens=reg["eval_tokens"] + r_off,
+                        offset_tokens=reg["offset_tokens"],
+                        rep_idx=rep_i,
+                        reg_idx=reg_i,
+                    )
+                    self.backend.flush_cache()
+                    self.backend.reset_timing()
+                    res = self.backend.run_workload_sample(pf_prompts, max_new_tokens=1, collect_logits=False)
+                    ext_ms = self._extract_extend_ms(res, include_idle=include_idle)
+                    if ext_ms <= 0.0:
+                        ext_ms = float(res.get("median_step_ms") or 0.0)
+                    if ext_ms > 0.0:
+                        reg_ms.append(ext_ms)
+                        label = f"B{reg['bs']}_R{reg_i}"
+                        per_regime_samples.setdefault(label, []).append(ext_ms)
+                    last_meta = {
+                        k: res.get(k)
+                        for k in ("timing_source", "gpu_buckets", "replay_buckets", "token_lock", "forward_modes")
+                    }
+                if len(reg_ms) == len(eval_plan):
+                    geo_ms = math.exp(sum(math.log(m) for m in reg_ms) / len(reg_ms))
+                    vals.append(geo_ms)
+            last_meta["prefill_regimes_ms"] = {
+                k: round(statistics.median(v), 3) for k, v in per_regime_samples.items() if v
+            }
+            last_meta["blind_multibatch_unaligned"] = True
+            return vals, last_meta
+
         warm_prompts = self._prefill_prompts_for_arm(rep_idx=0)
         self.backend.flush_cache()
         self.backend.reset_timing()
@@ -595,9 +740,10 @@ class PersistentTierWorker:
         bundle_dir = Path(payload["bundle_dir"])
         manifest_digest = payload.get("manifest_digest")
         pure_prefill = bool(self.objective["mode"] == "prefill" and self.objective.get("skip_decode_timing"))
-        pf_reps = max(3, min(5, self.repetitions))
+        pf_eval_plan = self._sample_prefill_eval_plan() if pure_prefill else None
+        pf_reps = 3 if (pf_eval_plan and len(pf_eval_plan) >= 2) else max(3, min(5, self.repetitions))
         if pure_prefill:
-            b0, b0_meta = self._measure_prefill_arm(reps=pf_reps)
+            b0, b0_meta = self._measure_prefill_arm(reps=pf_reps, eval_plan=pf_eval_plan)
         else:
             b0, _, b0_meta = self._measure_arm(collect_logits=False)
         b0_med = statistics.median(b0)
@@ -667,7 +813,7 @@ class PersistentTierWorker:
 
             if kv_gate["passed"]:
                 if pure_prefill:
-                    cand_ms, cand_meta = self._measure_prefill_arm(reps=pf_reps)
+                    cand_ms, cand_meta = self._measure_prefill_arm(reps=pf_reps, eval_plan=pf_eval_plan)
                     cand_cold_pf_ms = round(statistics.median(cand_ms), 3) if cand_ms else None
                 else:
                     cand_ms, _, cand_meta = self._measure_arm(collect_logits=False)
@@ -715,13 +861,13 @@ class PersistentTierWorker:
             }
 
         if pure_prefill:
-            b1, _ = self._measure_prefill_arm(reps=pf_reps)
+            b1, _ = self._measure_prefill_arm(reps=pf_reps, eval_plan=pf_eval_plan)
         else:
             b1, _, _ = self._measure_arm(collect_logits=False)
         aba = compute_paired_aba_ratio(b0, cand_ms, b1)
         if not aba["valid"] and aba["max_cv_pct"] <= 2.0 and 3.0 < aba["drift_pct"] <= 5.0:
             if pure_prefill:
-                b1_retry, _ = self._measure_prefill_arm(reps=pf_reps)
+                b1_retry, _ = self._measure_prefill_arm(reps=pf_reps, eval_plan=pf_eval_plan)
             else:
                 b1_retry, _, _ = self._measure_arm(collect_logits=False)
             aba_retry = compute_paired_aba_ratio(b0, cand_ms, b1_retry)
