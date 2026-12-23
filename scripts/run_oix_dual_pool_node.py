@@ -136,8 +136,6 @@ def _spawn_pool_worker(
     numa_node: int,
     vmm_sock: Path | None,
     port_offset: int,
-    escalate_to_pool: str | None,
-    escalate_min_speedup: float,
     allowed_modes: str | None = None,
     commit_cooldown_min: float = 0.0,
     holdout_config_json: str | None = None,
@@ -173,8 +171,6 @@ def _spawn_pool_worker(
         cmd.extend(["--holdout-config-json", holdout_config_json])
     if vmm_sock is not None:
         cmd.extend(["--vmm-socket", str(vmm_sock)])
-    if escalate_to_pool:
-        cmd.extend(["--escalate-to-pool", escalate_to_pool, "--escalate-min-speedup", str(escalate_min_speedup)])
     lf = log_file.open("ab")
     return subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
 
@@ -184,7 +180,7 @@ def main() -> int:
     ap.add_argument("--exp-dir", type=Path, required=True)
     ap.add_argument("--oix-root", type=Path, default=Path("/gpfs/users/jixinpeng/OpenInferX"))
     ap.add_argument("--python-bin", default="/opt/vllm-venv/bin/python3")
-    ap.add_argument("--mode", choices=("hot-promote", "symmetric", "single-pool", "dual-pool"), default="hot-promote")
+    ap.add_argument("--mode", choices=("hot-promote", "symmetric", "single-pool"), default="hot-promote")
     ap.add_argument("--commit-cooldown-min", type=float, default=0.0, help="Cooldown minutes between cold commits in single-pool mode")
     ap.add_argument("--holdout-config-json", default=None, help="Hidden holdout JSON passed strictly to oix-worker (never stored in agent-readable exp_config.json)")
     ap.add_argument("--slow-gpus", default="0,1")
@@ -193,7 +189,6 @@ def main() -> int:
     ap.add_argument("--fast-numa", type=int, default=1)
     ap.add_argument("--slow-vmm-sock", type=Path, default=Path("/tmp/oix-vmm-slow.sock"))
     ap.add_argument("--fast-vmm-sock", type=Path, default=Path("/tmp/oix-vmm-fast.sock"))
-    ap.add_argument("--escalate-min-speedup", type=float, default=1.015)
     ap.add_argument("--enable-vmm", action="store_true", default=True)
     ap.add_argument("--no-vmm", dest="enable_vmm", action="store_false")
     a = ap.parse_args()
@@ -240,25 +235,17 @@ def main() -> int:
             w0_pool, w1_pool = "prod0", "prod1"
             w0_q, w1_q = "default", "default"
             w0_modes, w1_modes = "commit,hot_patch", "hot_patch"
-            w1_esc = None
             print(f"[oix-dual-pool] HOT+PROMOTE mode: prod0 PROMOTE (GPUs={a.slow_gpus}, NUMA={a.slow_numa}, port+0, modes={w0_modes}) + prod1 HOT (GPUs={a.fast_gpus}, NUMA={a.fast_numa}, port+200, modes={w1_modes}) -> shared eval_queue/", flush=True)
         elif a.mode == "single-pool":
             w0_pool, w1_pool = "prod0", "prod1"
             w0_q, w1_q = "default", None
             w0_cd = float(a.commit_cooldown_min)
-            w1_esc = None
             spawn_w1 = False
             print(f"[oix-dual-pool] SINGLE-POOL mode: prod0 (GPUs={a.slow_gpus}, NUMA={a.slow_numa}, port+0, commit_cooldown={w0_cd}m) -> eval_queue/", flush=True)
-        elif a.mode == "symmetric":
+        else:
             w0_pool, w1_pool = "prod0", "prod1"
             w0_q, w1_q = "default", "default"
-            w1_esc = None
             print(f"[oix-dual-pool] SYMMETRIC mode: prod0 (GPUs={a.slow_gpus}, NUMA={a.slow_numa}, port+0) + prod1 (GPUs={a.fast_gpus}, NUMA={a.fast_numa}, port+200) -> shared eval_queue/", flush=True)
-        else:
-            w0_pool, w1_pool = "slow", "fast"
-            w0_q, w1_q = None, None
-            w1_esc = "slow"
-            print(f"[oix-dual-pool] DUAL-POOL mode: slow (GPUs={a.slow_gpus}, NUMA={a.slow_numa}, port+0) + fast (GPUs={a.fast_gpus}, NUMA={a.fast_numa}, port+200, escalate->slow)", flush=True)
 
         procs["worker_0"] = _spawn_pool_worker(
             oix_root=oix_root,
@@ -269,8 +256,6 @@ def main() -> int:
             numa_node=a.slow_numa,
             vmm_sock=slow_vmm_sock,
             port_offset=0,
-            escalate_to_pool=None,
-            escalate_min_speedup=a.escalate_min_speedup,
             allowed_modes=w0_modes,
             commit_cooldown_min=w0_cd,
             holdout_config_json=a.holdout_config_json,
@@ -286,8 +271,6 @@ def main() -> int:
                 numa_node=a.fast_numa,
                 vmm_sock=fast_vmm_sock,
                 port_offset=200,
-                escalate_to_pool=w1_esc,
-                escalate_min_speedup=a.escalate_min_speedup,
                 allowed_modes=w1_modes,
                 holdout_config_json=a.holdout_config_json,
                 log_file=log_dir / f"worker_{w1_pool}.log",
@@ -305,8 +288,7 @@ def main() -> int:
                         procs[name] = _spawn_pool_worker(
                             oix_root=oix_root, exp_dir=exp_dir, python_bin=a.python_bin,
                             pool=w0_pool, queue_pool=w0_q, numa_node=a.slow_numa,
-                            vmm_sock=slow_vmm_sock, port_offset=0, escalate_to_pool=None,
-                            escalate_min_speedup=a.escalate_min_speedup,
+                            vmm_sock=slow_vmm_sock, port_offset=0,
                             allowed_modes=w0_modes, commit_cooldown_min=w0_cd,
                             holdout_config_json=a.holdout_config_json,
                             log_file=log_dir / f"worker_{w0_pool}.log",
@@ -315,8 +297,7 @@ def main() -> int:
                         procs[name] = _spawn_pool_worker(
                             oix_root=oix_root, exp_dir=exp_dir, python_bin=a.python_bin,
                             pool=w1_pool, queue_pool=w1_q, numa_node=a.fast_numa,
-                            vmm_sock=fast_vmm_sock, port_offset=200, escalate_to_pool=w1_esc,
-                            escalate_min_speedup=a.escalate_min_speedup,
+                            vmm_sock=fast_vmm_sock, port_offset=200,
                             allowed_modes=w1_modes,
                             holdout_config_json=a.holdout_config_json,
                             log_file=log_dir / f"worker_{w1_pool}.log",
