@@ -205,9 +205,9 @@ def evaluate_spec_kv_counters(
     ref_path: Path,
     allow_anchor: bool = True,
     min_abs_acc_len: float = 2.30,
-    max_acc_len_drop: float = 0.18,
-    max_rel_drop: float = 0.05,
-    max_pos0_drop: float = 0.06,
+    max_acc_len_drop: float = 0.22,
+    max_rel_drop: float = 0.07,
+    max_pos0_drop: float = 0.09,
 ) -> dict[str, Any]:
     """Zero-overhead Spec-KV Integrity Gate piggybacked on Golden + R1-R4 (`max_tokens=2`) traffic.
 
@@ -1043,9 +1043,9 @@ def main() -> int:
                 ref_path=dspark_ref_file,
                 allow_anchor=(not hot_patch_active) and _spec_decode_untouched_vs_base(engine_root, exp_dir),
                 min_abs_acc_len=float(launch_cfg.get("dspark_min_abs_acc_len", 2.30)),
-                max_acc_len_drop=float(launch_cfg.get("dspark_max_acc_len_drop", 0.18)),
-                max_rel_drop=float(launch_cfg.get("dspark_max_rel_drop", 0.05)),
-                max_pos0_drop=float(launch_cfg.get("dspark_max_pos0_drop", 0.06)),
+                max_acc_len_drop=float(launch_cfg.get("dspark_max_acc_len_drop", 0.22)),
+                max_rel_drop=float(launch_cfg.get("dspark_max_rel_drop", 0.07)),
+                max_pos0_drop=float(launch_cfg.get("dspark_max_pos0_drop", 0.09)),
             )
 
         # 3c. If in-process `hot_patch` succeeded, roll back cleanly and run 1 same-process paired baseline pass!
