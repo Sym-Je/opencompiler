@@ -140,6 +140,7 @@ def _spawn_pool_worker(
     escalate_min_speedup: float,
     allowed_modes: str | None = None,
     commit_cooldown_min: float = 0.0,
+    holdout_config_json: str | None = None,
     log_file: Path,
 ) -> subprocess.Popen:
     env = dict(os.environ)
@@ -168,6 +169,8 @@ def _spawn_pool_worker(
         cmd.extend(["--allowed-modes", allowed_modes])
     if commit_cooldown_min and float(commit_cooldown_min) > 0:
         cmd.extend(["--commit-cooldown-min", str(commit_cooldown_min)])
+    if holdout_config_json:
+        cmd.extend(["--holdout-config-json", holdout_config_json])
     if vmm_sock is not None:
         cmd.extend(["--vmm-socket", str(vmm_sock)])
     if escalate_to_pool:
@@ -183,6 +186,7 @@ def main() -> int:
     ap.add_argument("--python-bin", default="/opt/vllm-venv/bin/python3")
     ap.add_argument("--mode", choices=("hot-promote", "symmetric", "single-pool", "dual-pool"), default="hot-promote")
     ap.add_argument("--commit-cooldown-min", type=float, default=0.0, help="Cooldown minutes between cold commits in single-pool mode")
+    ap.add_argument("--holdout-config-json", default=None, help="Hidden holdout JSON passed strictly to oix-worker (never stored in agent-readable exp_config.json)")
     ap.add_argument("--slow-gpus", default="0,1")
     ap.add_argument("--fast-gpus", default="2,3")
     ap.add_argument("--slow-numa", type=int, default=0)
@@ -269,6 +273,7 @@ def main() -> int:
             escalate_min_speedup=a.escalate_min_speedup,
             allowed_modes=w0_modes,
             commit_cooldown_min=w0_cd,
+            holdout_config_json=a.holdout_config_json,
             log_file=log_dir / f"worker_{w0_pool}.log",
         )
         if spawn_w1:
@@ -284,6 +289,7 @@ def main() -> int:
                 escalate_to_pool=w1_esc,
                 escalate_min_speedup=a.escalate_min_speedup,
                 allowed_modes=w1_modes,
+                holdout_config_json=a.holdout_config_json,
                 log_file=log_dir / f"worker_{w1_pool}.log",
             )
 
@@ -302,6 +308,7 @@ def main() -> int:
                             vmm_sock=slow_vmm_sock, port_offset=0, escalate_to_pool=None,
                             escalate_min_speedup=a.escalate_min_speedup,
                             allowed_modes=w0_modes, commit_cooldown_min=w0_cd,
+                            holdout_config_json=a.holdout_config_json,
                             log_file=log_dir / f"worker_{w0_pool}.log",
                         )
                     elif name == "worker_1":
@@ -311,6 +318,7 @@ def main() -> int:
                             vmm_sock=fast_vmm_sock, port_offset=200, escalate_to_pool=w1_esc,
                             escalate_min_speedup=a.escalate_min_speedup,
                             allowed_modes=w1_modes,
+                            holdout_config_json=a.holdout_config_json,
                             log_file=log_dir / f"worker_{w1_pool}.log",
                         )
                     elif name == "vmm_slow":
