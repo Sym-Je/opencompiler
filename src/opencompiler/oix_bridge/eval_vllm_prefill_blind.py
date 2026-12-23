@@ -668,6 +668,222 @@ def verify_long_context_kv_fidelity(
     }
 
 
+def _percentile(vals: list[float], p: float) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    idx = min(len(s) - 1, max(0, int(math.ceil((p / 100.0) * len(s))) - 1))
+    return float(s[idx])
+
+
+def load_holdout_prompts(
+    holdout_cfg: dict[str, Any],
+    *,
+    slicer: BlindPromptSlicer,
+) -> list[str]:
+    """Build deterministic holdout replay prompts from either AgentX block-hash traces OR plain prompt JSON.
+
+    Supports both:
+      1. AgentX trace directory/files (`{"block_size": 64, "requests": [{"in": ..., "hash_ids": [...]}]}`):
+         deterministically synthesizes unique text blocks per `(trace_idx, hash_id)` so multi-turn prefix
+         trees and real ISL distributions match live MaaS traffic without exposing hidden holdout text;
+      2. Plain JSON list (`["prompt", ...]` or `[{"prompt": "..."}]`) for any model/workload.
+    """
+    src_raw = str(holdout_cfg.get("traces_dir") or holdout_cfg.get("prompts_path") or "").strip()
+    if not src_raw:
+        return []
+    src = Path(src_raw)
+    if not src.exists():
+        return []
+
+    max_reqs = max(4, int(holdout_cfg.get("num_requests", 48)))
+    max_in_tok = max(512, int(holdout_cfg.get("max_input_tokens", 65536)))
+    min_in_tok = max(32, int(holdout_cfg.get("min_input_tokens", 256)))
+
+    files = sorted(src.glob("*.json")) if src.is_dir() else [src]
+    prompts: list[str] = []
+    block_text_cache: dict[tuple[int, int], str] = {}
+
+    for t_idx, fp in enumerate(files):
+        if len(prompts) >= max_reqs:
+            break
+        try:
+            data = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, list):
+            for item in data:
+                if len(prompts) >= max_reqs:
+                    break
+                txt = str(item["prompt"] if isinstance(item, dict) and "prompt" in item else item).strip()
+                if txt:
+                    prompts.append(txt)
+            continue
+        if isinstance(data, dict) and isinstance(data.get("prompts"), list):
+            for item in data["prompts"]:
+                if len(prompts) >= max_reqs:
+                    break
+                txt = str(item).strip()
+                if txt:
+                    prompts.append(txt)
+            continue
+        reqs = data.get("requests") if isinstance(data, dict) else None
+        if not isinstance(reqs, list):
+            continue
+        blk_sz = max(16, int(data.get("block_size") or 64))
+        max_blks = max(1, max_in_tok // blk_sz)
+        # Take contiguous multi-turn slices from each trace so real prefix-sharing trees remain intact!
+        per_trace_cap = max(8, math.ceil(max_reqs / max(1, len(files))))
+        taken = 0
+        for req in reqs:
+            if len(prompts) >= max_reqs or taken >= per_trace_cap:
+                break
+            if not isinstance(req, dict):
+                continue
+            in_tok = int(req.get("in") or 0)
+            hids = req.get("hash_ids")
+            if in_tok < min_in_tok or not isinstance(hids, list) or not hids:
+                continue
+            capped_hids = hids[:max_blks]
+            parts: list[str] = []
+            for hid_raw in capped_hids:
+                hid = int(hid_raw)
+                key = (t_idx, hid)
+                blk = block_text_cache.get(key)
+                if blk is None:
+                    blk = f"[hx{t_idx}_{hid}] " + slicer.slice_text(
+                        t_idx + hid,
+                        target_tokens=max(8, blk_sz - 6),
+                        offset_tokens=(hid * 29 + t_idx * 13) % 4096,
+                    )
+                    block_text_cache[key] = blk
+                parts.append(blk)
+            prompts.append(" ".join(parts))
+            taken += 1
+    return prompts[:max_reqs]
+
+
+def run_holdout_replay_gate(
+    inf_url: str,
+    *,
+    holdout_cfg: dict[str, Any],
+    slicer: BlindPromptSlicer,
+    ref_path: Path,
+    dspark_ref_path: Path,
+    has_spec_cfg: bool,
+) -> dict[str, Any]:
+    """Contender-Only Hidden Holdout Gate (runs ONLY on Mode B candidates that beat current Champion on `core`).
+
+    Replays real multi-turn AgentX / holdout traffic under realistic concurrency, checking:
+      1. 100% completion (0 crashes/timeouts/OOM);
+      2. Tight large-sample DSpark Spec-KV fidelity (400-800+ drafts via `max_tokens=10` streaming);
+      3. Non-regression on `holdout_ttft_p50_ms` and `holdout_ttft_p99_ms` against anchored `holdout_ref.json`.
+    """
+    t0 = time.perf_counter()
+    prompts = load_holdout_prompts(holdout_cfg, slicer=slicer)
+    if not prompts:
+        return {"ok": True, "skipped": True, "reason": "no_holdout_prompts_loaded"}
+
+    apc_reset = _reset_vllm_prefix_cache(inf_url)
+    conc = max(1, int(holdout_cfg.get("concurrency", 6)))
+    max_tok = max(2, int(holdout_cfg.get("max_tokens", 10 if has_spec_cfg else 2)))
+    timeout_s = float(holdout_cfg.get("timeout_s", 300.0))
+
+    spec_before = _scrape_spec_decode_counters(inf_url) if has_spec_cfg else {"found": False}
+    pfx_before = _scrape_prefix_cache_counters(inf_url)
+    bench = run_http_open_loop_bench(
+        inf_url,
+        prompts,
+        max_tokens=max_tok,
+        concurrency=conc,
+        temperature=0.0,
+        timeout_s=timeout_s,
+    )
+    pfx_after = _scrape_prefix_cache_counters(inf_url)
+    spec_after = _scrape_spec_decode_counters(inf_url) if has_spec_cfg else {"found": False}
+    elapsed_s = round(time.perf_counter() - t0, 3)
+
+    per_req = list(bench.get("per_request") or [])
+    ok_reqs = [r for r in per_req if r.get("ok")]
+    ttfts = [float(r["ttft_ms"]) for r in ok_reqs if r.get("ttft_ms") is not None]
+    dq = pfx_after.get("vllm:prefix_cache_queries_total", 0.0) - pfx_before.get("vllm:prefix_cache_queries_total", 0.0)
+    dh = pfx_after.get("vllm:prefix_cache_hits_total", 0.0) - pfx_before.get("vllm:prefix_cache_hits_total", 0.0)
+    hit_ratio = round(dh / dq, 4) if dq > 0 else None
+
+    if not bench.get("ok") or len(ok_reqs) != len(prompts) or not ttfts:
+        return {
+            "ok": False,
+            "skipped": False,
+            "elapsed_s": elapsed_s,
+            "completed": len(ok_reqs),
+            "total": len(prompts),
+            "reason": f"holdout_incomplete_requests ({len(ok_reqs)}/{len(prompts)})",
+        }
+
+    p50 = round(_percentile(ttfts, 50.0), 3)
+    p95 = round(_percentile(ttfts, 95.0), 3)
+    p99 = round(_percentile(ttfts, 99.0), 3)
+    cur = {
+        "num_requests": len(prompts),
+        "concurrency": conc,
+        "ttft_p50_ms": p50,
+        "ttft_p95_ms": p95,
+        "ttft_p99_ms": p99,
+        "prefix_cache_hit_ratio": hit_ratio,
+        "elapsed_s": elapsed_s,
+    }
+
+    # Large-sample tight DSpark Spec-KV check (much lower binomial variance than core's 160 drafts!)
+    dspark_holdout: dict[str, Any] = {"ok": True, "skipped": True}
+    if has_spec_cfg:
+        dspark_holdout = evaluate_spec_kv_counters(
+            spec_before,
+            spec_after,
+            ref_path=dspark_ref_path,
+            allow_anchor=False,
+            min_abs_acc_len=float(holdout_cfg.get("dspark_min_abs_acc_len", 2.45)),
+            max_acc_len_drop=float(holdout_cfg.get("dspark_max_acc_len_drop", 0.14)),
+            max_rel_drop=float(holdout_cfg.get("dspark_max_rel_drop", 0.05)),
+            max_pos0_drop=float(holdout_cfg.get("dspark_max_pos0_drop", 0.055)),
+        )
+
+    violations: list[str] = []
+    if not dspark_holdout.get("ok", True):
+        violations.append(f"holdout_{dspark_holdout.get('reason') or 'dspark_failed'}")
+
+    anchored = False
+    ref_data: dict[str, Any] | None = None
+    if not ref_path.is_file():
+        if not violations:
+            atomic_write_json(ref_path, cur)
+            anchored = True
+            ref_data = cur
+    else:
+        ref_data = json.loads(ref_path.read_text(encoding="utf-8"))
+        max_p50_reg = float(holdout_cfg.get("max_p50_regression_pct", 5.0))
+        max_p99_reg = float(holdout_cfg.get("max_p99_regression_pct", 8.0))
+        ref_p50 = float(ref_data.get("ttft_p50_ms") or 0.0)
+        ref_p99 = float(ref_data.get("ttft_p99_ms") or 0.0)
+        if ref_p50 > 0 and p50 > ref_p50 * (1.0 + max_p50_reg / 100.0):
+            violations.append(f"holdout_p50_regressed ({p50:.1f}ms > {ref_p50:.1f}ms +{max_p50_reg:.1f}%)")
+        if ref_p99 > 0 and p99 > ref_p99 * (1.0 + max_p99_reg / 100.0):
+            violations.append(f"holdout_p99_regressed ({p99:.1f}ms > {ref_p99:.1f}ms +{max_p99_reg:.1f}%)")
+        # Ratchet holdout reference downward when a clean contender improves holdout p50!
+        if not violations and ref_p50 > 0 and p50 < ref_p50:
+            atomic_write_json(ref_path, cur)
+
+    return {
+        "ok": len(violations) == 0,
+        "skipped": False,
+        "anchored": anchored,
+        "apc_reset": apc_reset,
+        "current": cur,
+        "reference": ref_data,
+        "dspark_large_sample": dspark_holdout,
+        "reason": "; ".join(violations),
+    }
+
+
 def _collect_engine_telemetry(
     rpc_url: str | None,
     trace_dir: Path,
@@ -1101,7 +1317,7 @@ def main() -> int:
 
         primary_metric_ms = matrix_res.get("geomean_ms")
         hp_rollback_ok = (not hot_patch_info.get("enabled")) or bool(hot_patch_info.get("rollback_ok", False))
-        overall_ok = bool(
+        core_ok = bool(
             acc_gate.get("ok", False)
             and long_ctx_kv_gate.get("ok", False)
             and dspark_spec_gate.get("ok", False)
@@ -1111,6 +1327,56 @@ def main() -> int:
             and hp_rollback_ok
             and primary_metric_ms is not None
         )
+
+        # 4b. Contender-Only Holdout Replay Gate (0.00s on hot_patch & non-winning commits; runs ONLY when a Mode B
+        #     commit passes all `core` gates AND beats current Champion -> final coronation audit against real traffic!)
+        eval_suite = str(os.environ.get("OIX_EVAL_SUITE", "core")).strip().lower()
+        holdout_raw = os.environ.get("OIX_HOLDOUT_CONFIG_JSON", "").strip()
+        holdout_cfg = json.loads(holdout_raw) if holdout_raw.startswith("{") else dict(launch_cfg.get("holdout_config") or {})
+        champ_ms_raw = os.environ.get("OIX_CHAMPION_PRIMARY_MS", "").strip()
+        min_prom_sp = float(os.environ.get("OIX_MIN_PROMOTION_SPEEDUP", "1.005") or "1.005")
+        is_contender = False
+        if core_ok and eval_suite == "full" and primary_metric_ms is not None:
+            if not champ_ms_raw:
+                is_contender = True
+            else:
+                try:
+                    champ_ms_val = float(champ_ms_raw)
+                    is_contender = bool(champ_ms_val > 0 and (champ_ms_val / float(primary_metric_ms)) >= min_prom_sp)
+                except ValueError:
+                    is_contender = True
+
+        holdout_gate: dict[str, Any] = {
+            "ok": True,
+            "skipped": True,
+            "suite": eval_suite,
+            "is_contender": is_contender,
+            "reason": "core_suite_only" if eval_suite != "full" else ("core_failed_or_not_contender" if not is_contender else "holdout_disabled"),
+        }
+        if is_contender and not a.quick_smoke and bool(holdout_cfg.get("enabled", False)):
+            holdout_ref = (
+                (exp_dir / "artifacts" / "holdout_ref.json")
+                if exp_dir is not None
+                else (cand_art_dir / "holdout_ref.json")
+            )
+            dspark_ref_h = (
+                (exp_dir / "artifacts" / "dspark_spec_ref.json")
+                if exp_dir is not None
+                else (cand_art_dir / "dspark_spec_ref.json")
+            )
+            with _exclusive_timing_lock():
+                holdout_gate = run_holdout_replay_gate(
+                    inf_url,
+                    holdout_cfg=holdout_cfg,
+                    slicer=slicer,
+                    ref_path=holdout_ref,
+                    dspark_ref_path=dspark_ref_h,
+                    has_spec_cfg=has_spec_cfg,
+                )
+            holdout_gate["suite"] = eval_suite
+            holdout_gate["is_contender"] = True
+
+        overall_ok = bool(core_ok and holdout_gate.get("ok", True))
         fail_reasons: list[str] = []
         if not acc_gate.get("ok", False):
             fail_reasons.append("golden_sequence_accuracy_failed")
@@ -1126,6 +1392,8 @@ def main() -> int:
             fail_reasons.append("r4_prefix_cache_hit_below_85pct")
         if not hp_rollback_ok:
             fail_reasons.append("hot_patch_rollback_failed")
+        if not holdout_gate.get("ok", True):
+            fail_reasons.append(str(holdout_gate.get("reason") or "holdout_gate_failed"))
 
         payload_out = {
             "ok": overall_ok,
@@ -1133,6 +1401,7 @@ def main() -> int:
             "failure_reason": "; ".join(fail_reasons),
             "engine": "vllm",
             "pool": eval_pool,
+            "eval_suite": eval_suite,
             "mode": launch_cfg.get("mode", "colocated"),
             "primary_regime": "maas_prefill_4regime_geomean",
             "primary_metric_kind": "prefill_blind_4regime_ttft_geomean_ms" if bench_max_tok >= 2 else "prefill_blind_4regime_geomean_ms",
@@ -1144,10 +1413,12 @@ def main() -> int:
                 "long_ctx_kv_fidelity": long_ctx_kv_gate,
                 "dspark_spec_fidelity": dspark_spec_gate,
                 "r4_prefix_hit_ok": r4_hit_ok,
+                "holdout_gate": holdout_gate,
             },
             "metrics": {
                 "prefill_blind_matrix": matrix_res,
                 "hot_patch": hot_patch_info,
+                "holdout_gate": holdout_gate,
                 "engine_tier": engine_metrics,
                 "launch_config": launch_cfg,
             },

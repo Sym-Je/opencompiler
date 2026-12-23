@@ -375,6 +375,83 @@ class TestOixBridge(unittest.TestCase):
             self.assertNotIn("max_tokens=1", p3)
             self.assertNotIn("deepseek_v41", p3)
 
+    def test_contender_only_agentx_holdout_gate(self) -> None:
+        import opencompiler.oix_bridge.eval_vllm_prefill_blind as ev_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tdir = root / "traces"
+            tdir.mkdir()
+            # Synthesize authentic AgentX block-hash multi-turn trace (shared prefix blocks 10..13)
+            (tdir / "t0.json").write_text(
+                json.dumps({
+                    "block_size": 64,
+                    "requests": [
+                        {"t": 0.0, "in": 256, "hash_ids": [10, 11, 12, 13]},
+                        {"t": 1.0, "in": 320, "hash_ids": [10, 11, 12, 13, 14]},
+                        {"t": 2.0, "in": 384, "hash_ids": [10, 11, 12, 13, 14, 15]},
+                        {"t": 3.0, "in": 256, "hash_ids": [20, 21, 22, 23]},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            slicer = BlindPromptSlicer(["alpha beta gamma delta epsilon zeta eta theta " * 200])
+            prompts = ev_mod.load_holdout_prompts({"traces_dir": str(tdir), "num_requests": 4}, slicer=slicer)
+            self.assertEqual(len(prompts), 4)
+            # Request 1 is an exact prefix of Request 2 -> real multi-turn APC sharing preserved!
+            self.assertTrue(prompts[1].startswith(prompts[0]))
+            self.assertTrue(prompts[2].startswith(prompts[1]))
+            self.assertFalse(prompts[3].startswith(prompts[0]))
+
+            # Test holdout anchor -> pass -> fail closed on P99 regression -> fail closed on tight DSpark drop
+            ref_path = root / "holdout_ref.json"
+            dspark_ref = root / "dspark_spec_ref.json"
+            dspark_ref.write_text(json.dumps({"mean_acc_len": 3.0, "pos0_rate": 0.75}), encoding="utf-8")
+
+            def _run(ttfts: list[float], acc_toks: float, pos0_acc: float) -> dict:
+                spec_seq = iter([
+                    {"found": True, "totals": {"drafts": 0.0, "draft_tokens": 0.0, "accepted_tokens": 0.0, "verified_tokens": 0.0}, "acc_pos": {0: 0.0}, "draft_pos": {0: 0.0}},
+                    {"found": True, "totals": {"drafts": 400.0, "draft_tokens": 2000.0, "accepted_tokens": acc_toks, "verified_tokens": 2000.0}, "acc_pos": {0: pos0_acc}, "draft_pos": {0: 400.0}},
+                ])
+                with (
+                    mock.patch.object(ev_mod, "_reset_vllm_prefix_cache", return_value={"ok": True}),
+                    mock.patch.object(ev_mod, "_scrape_prefix_cache_counters", return_value={}),
+                    mock.patch.object(ev_mod, "_scrape_spec_decode_counters", side_effect=lambda _u: next(spec_seq)),
+                    mock.patch.object(
+                        ev_mod,
+                        "run_http_open_loop_bench",
+                        return_value={"ok": True, "per_request": [{"ok": True, "ttft_ms": x} for x in ttfts]},
+                    ),
+                ):
+                    return ev_mod.run_holdout_replay_gate(
+                        "http://127.0.0.1:8000",
+                        holdout_cfg={"traces_dir": str(tdir), "num_requests": 4, "concurrency": 2, "max_p50_regression_pct": 5.0, "max_p99_regression_pct": 8.0},
+                        slicer=slicer,
+                        ref_path=ref_path,
+                        dspark_ref_path=dspark_ref,
+                        has_spec_cfg=True,
+                    )
+
+            # 1. Anchor clean contender (p50=100, p99=200, acc_len=3.0, pos0=0.75)
+            r_anchor = _run([90.0, 100.0, 110.0, 200.0], acc_toks=800.0, pos0_acc=300.0)
+            self.assertTrue(r_anchor["ok"])
+            self.assertTrue(r_anchor["anchored"])
+            self.assertTrue(ref_path.is_file())
+
+            # 2. Faster contender passes and ratchets holdout_ref downward
+            r_win = _run([80.0, 90.0, 100.0, 180.0], acc_toks=796.0, pos0_acc=296.0)
+            self.assertTrue(r_win["ok"])
+
+            # 3. Tail P99 regresses badly (260ms vs 180ms ref) -> MUST fail closed!
+            r_p99_fail = _run([85.0, 90.0, 105.0, 260.0], acc_toks=796.0, pos0_acc=296.0)
+            self.assertFalse(r_p99_fail["ok"])
+            self.assertIn("holdout_p99_regressed", r_p99_fail["reason"])
+
+            # 4. Tight large-sample DSpark drop (acc_len=2.80, drop=0.20 > 0.14) -> MUST fail closed!
+            r_spec_fail = _run([80.0, 88.0, 95.0, 175.0], acc_toks=720.0, pos0_acc=296.0)
+            self.assertFalse(r_spec_fail["ok"])
+            self.assertIn("holdout_dspark_acc_len_regressed", r_spec_fail["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()
