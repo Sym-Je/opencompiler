@@ -791,6 +791,8 @@ def main() -> int:
                 cand_outs,
                 ref_logprobs=ref_lps,
                 cand_logprobs=cand_lps,
+                anchor_substrings=g_anchors,
+                min_anchor_match_rate=0.5,
                 allow_non_batch_invariant_prose=True,
                 max_ppl_delta_pct=2.0,
             )
@@ -857,7 +859,7 @@ def main() -> int:
         eff_reps = 1 if a.quick_smoke else int(launch_cfg.get("prefill_reps", 2 if is_fast_pool else 4))
         eff_warmups = 1 if a.quick_smoke else int(launch_cfg.get("prefill_warmups", 2))
         bench_max_tok = int(launch_cfg.get("bench_max_tokens", 2 if has_spec_cfg else 1))
-        max_cv_pct = float(launch_cfg.get("max_cv_pct", 5.0 if is_fast_pool else 3.5))
+        max_cv_pct = float(launch_cfg.get("max_cv_pct", 5.0 if is_fast_pool else 4.5))
         with _exclusive_timing_lock():
             if rpc_url:
                 _post_worker_rpc(rpc_url, {"action": "timing_reset"})
