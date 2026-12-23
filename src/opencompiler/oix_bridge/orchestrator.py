@@ -97,24 +97,34 @@ def build_oix_lane_prompt(
   - Shared evaluation queue receipts (drained in parallel by 2× symmetric 2xB300 Production DEP2+DSpark workers; any verified winner promotes directly to `refs/oix/<exp>/champion`!): `{exp_dir}/eval_queue/done/<cand_id>.json`
 {pb_line}- Local host environment: {bench_note}
 
-## Lean High-Throughput Production Optimization Loop
+## High-Throughput 2-Mode Optimization Loop (DEFAULT: 25s In-Process `hot_patch`!)
 1. **Orient first**: Read `{exp_dir}/ledger/board.jsonl` (tail 30), `{exp_dir}/ledger/lineage.jsonl` (tail 20), and `{exp_dir}/artifacts/baseline_radar.json`. Check the current Champion commit SHA (`git -C {lane_dir} rev-parse refs/oix/dsv41-vllm-dep2-prefill-dual/champion 2>/dev/null || git -C {lane_dir} rev-parse HEAD`). Whenever a sibling lane promotes a new Champion, rebase/merge it into `{lane_dir}` so wins compound!
-2. **Inspect real `vllm-maas` code & design a physical, high-impact optimization**:
-   - You own full-stack freedom inside `{lane_dir}`: custom Triton / C-ABI CUDA kernels (`openinferx.accel.compile_cache.compile_cuda_cas`), `torch.compile` / `custom_op` fusions, NVLink EP2/DP2 All2All/AllReduce overlap, MLA Sparse Attention & MXFP4 indexer optimizations, Engram CPU-offload overlap, legitimate DSpark kernel optimizations, V1 `GPUModelRunner` / APC host-prep elimination, and clean `launch_args` tuning.
-   - Always check Python syntax locally (`python3 -m py_compile <changed.py>`) and keep commits clean, minimal, and directly PR-ready for upstream `vllm-maas`!
-   - Commit cleanly inside `{lane_dir}` (`git status` clean, `git commit -am "<concise message>"`) before submitting (`oix-submit` rejects dirty worktrees).
-3. **Submit to the unified Production B300 Queue (`eval_queue/`, drained in parallel by `prod0` GPU 0,1/NUMA-0 + `prod1` GPU 2,3/NUMA-1)**:
-   - Every submission is a full Production MaaS 40L `DEP2 + DSpark (γ=5)` evaluation (NO double Fast→Slow reboot!). Any strictly faster verified candidate promotes directly to `refs/oix/<exp>/champion`!
-   ```bash
-   PYTHONPATH={oix_root}/src python3 {oix_root}/scripts/oix-submit \\
-     --exp-dir {exp_dir} \\
-     --lane {lane_name} \\
-     --cand-id {lane_name}-<short-id> \\
-     --hypothesis "<one-sentence physical hypothesis>"
-   ```
-   Wait until `{exp_dir}/eval_queue/done/<cand_id>.json` appears (poll every 20s up to 1200s). Inspect `receipt.ok`, `receipt.primary_metric_ms` (4-regime streaming TTFT geomean), `receipt.speedup`, `receipt.promoted`, `receipt.failure_reason`, per-regime R1-R4 latencies (`B2_R0`, `B4_R1`, `B8_R2`, `B2_P48K_R3`), and `accuracy.dspark_spec_fidelity`.
-   - If your change regressed or failed, revert (`git reset --hard <prev_sha>`) or fix the root cause before iterating — never stack broken commits!
-4. **Share knowledge**: Append one concise JSONL finding (hypothesis, exact R1-R4 TTFT numbers, speedup, `acc_len`, promoted/rejected reason, next bottleneck) to `{exp_dir}/ledger/board.jsonl` so sibling lanes compound your wins and avoid dead ends.
+2. **MODE A — DEFAULT FAST PATH: In-Process `hot_patch` (~25–35s, ZERO vLLM reboot, same-process paired speedup!)**:
+   - **ALWAYS prefer `hot_patch` first** for operator, forward-pass, fusion, attention/indexer/MoE/Engram/DSpark Python/Triton/CUDA (`ctx.compile_cuda`) optimizations! `eval_queue` prioritizes `hot_patch` jobs ahead of cold restarts so the resident 40L vLLM server stays hot and evaluates 10–20× faster!
+   - Create a tiny patch bundle directory inside `{exp_dir}/artifacts/bundles/{lane_name}-<id>/` containing:
+     - `manifest.json`: `{{"entrypoint": "forward.py", "recapture_graphs": false}}` (set `"recapture_graphs": false` for eager/Prefill-only paths outside CUDA graphs → `0.1s` swap & ~25s total; set `"recapture_graphs": true` if patching a `CUSTOM_OP_TRAMPOLINE_REGISTRY` op captured inside `FULL_AND_PIECEWISE` CUDA graphs → ~55s swap).
+     - `forward.py`: defines `def build(ctx):` using transactional hooks (`ctx.replace_at_commit(obj, "method", new_fn)`, `ctx.replace_dict_item(d, k, v)`, `ctx.replace_custom_op("vllm::<op>", new_fn)`, `ctx.compile_cuda(...)`) — automatically rolled back to `CanonicalBaseline` after eval!
+   - Submit WITHOUT cold-restarting vLLM:
+     ```bash
+     PYTHONPATH={oix_root}/src python3 {oix_root}/scripts/oix-submit \\
+       --exp-dir {exp_dir} \\
+       --lane {lane_name} \\
+       --cand-id {lane_name}-hp-<short-id> \\
+       --patch-bundle {exp_dir}/artifacts/bundles/{lane_name}-<short-id> \\
+       --hypothesis "<one-sentence physical hypothesis>"
+     ```
+   - Inspect `{exp_dir}/eval_queue/done/<cand_id>.json`: check `receipt.ok`, `receipt.primary_metric_ms`, `metrics.hot_patch.paired_same_process_speedup`, `accuracy.long_ctx_kv_fidelity`, and `accuracy.dspark_spec_fidelity` (`acc_len`, `pos0`).
+3. **MODE B — Cold-Restart Git Commit Promotion (~10 min, ONLY for landing verified `hot_patch` wins or non-hot-patchable scheduler/startup edits)**:
+   - Once you have 1+ verified `hot_patch` wins (or need to edit vLLM startup/scheduler/CUDA-graph-init code that cannot be hot-patched), write the clean, minimal, PR-ready change into `{lane_dir}`, run `python3 -m py_compile <changed.py>`, `git commit -am "<concise message>"`, and submit WITHOUT `--patch-bundle` to promote `refs/oix/<exp>/champion`:
+     ```bash
+     PYTHONPATH={oix_root}/src python3 {oix_root}/scripts/oix-submit \\
+       --exp-dir {exp_dir} \\
+       --lane {lane_name} \\
+       --cand-id {lane_name}-<short-id> \\
+       --hypothesis "<one-sentence physical hypothesis>"
+     ```
+   - If a commit regresses or fails, revert (`git reset --hard <prev_sha>`) before iterating — never stack broken commits!
+4. **Share knowledge**: Append one concise JSONL finding (hypothesis, exact R1-R4 TTFT numbers, speedup / paired speedup, `acc_len`, promoted/rejected reason, next bottleneck) to `{exp_dir}/ledger/board.jsonl` so sibling lanes compound your wins and avoid dead ends.
 
 ## Hard Invariants (NEVER Violate)
 - **Strict PD Main-KV & Spec-KV Integrity**: NEVER alter KV cache layout/page size/quant format, NEVER skip attention/MoE/indexer work, and NEVER skip/corrupt DSpark Context KV precomputation! Benchmark requests run `max_tokens=2` (scoring pure streaming TTFT while verifying token #2 with DSpark) so both Main-KV (`18K` Cold + `48K` Cached Teacher-Forcing NLL `delta <= 0.15`) and Spec-KV (piggybacked Prometheus `mean_acc_len >= 2.30` & `<= 5%` drop, `pos0` drop `<= 0.06`) are enforced fail-closed on every run.

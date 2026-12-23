@@ -754,6 +754,72 @@ def main() -> int:
 
         eval_pool = str(os.environ.get("OIX_EVAL_POOL") or launch_cfg.get("pool") or "default").strip().lower()
         is_fast_pool = eval_pool == "fast"
+        hot_patch_bundle_dir = os.environ.get("OIX_HOT_PATCH_BUNDLE_DIR", "").strip()
+        hot_patch_cand_id = os.environ.get("OIX_HOT_PATCH_CAND_ID", "").strip() or "hot_patch"
+        hot_patch_active = False
+        hot_patch_info: dict[str, Any] = {"enabled": False}
+        paired_base_ms: float | None = None
+
+        # 0a. Transactional in-process `hot_patch` (if OIX_HOT_PATCH_BUNDLE_DIR is set on a warm resident server):
+        #     ensures clean CanonicalBaseline -> runs quick paired baseline sanity -> `direct_swap` -> guaranteed rollback in finally!
+        if hot_patch_bundle_dir and rpc_url:
+            bdir = Path(hot_patch_bundle_dir)
+            manifest_recapture = True
+            mpath = bdir / "manifest.json"
+            if mpath.is_file():
+                try:
+                    mdata = json.loads(mpath.read_text(encoding="utf-8"))
+                    if "recapture_graphs" in mdata:
+                        manifest_recapture = bool(mdata["recapture_graphs"])
+                except Exception:
+                    pass
+            st_rpc = _post_worker_rpc(rpc_url, {"action": "status"}, timeout_s=30.0)
+            if not st_rpc.get("ok") or st_rpc.get("retired"):
+                raise RuntimeError(f"Resident vLLM worker unhealthy/retired before hot_patch: {st_rpc}")
+            if st_rpc.get("active_candidate_id") is not None:
+                rb0 = _post_worker_rpc(rpc_url, {"action": "restore_baseline"}, timeout_s=300.0)
+                if not rb0.get("ok"):
+                    raise RuntimeError(f"Pre-swap restore_baseline failed: {rb0}")
+                st_rpc = _post_worker_rpc(rpc_url, {"action": "status"}, timeout_s=30.0)
+            gen0 = int(st_rpc.get("generation", 0))
+            hot_patch_info = {
+                "enabled": True,
+                "bundle_dir": str(bdir),
+                "candidate_id": hot_patch_cand_id,
+                "recapture_graphs": manifest_recapture,
+                "pre_generation": gen0,
+            }
+            # Apply `direct_swap` in lockstep across all DP/EP ranks BEFORE verify & benchmark!
+            t_swap0 = time.perf_counter()
+            swap_res = _post_worker_rpc(
+                rpc_url,
+                {
+                    "action": "direct_swap",
+                    "candidate_id": hot_patch_cand_id,
+                    "bundle_dir": str(bdir),
+                    "expected_generation": gen0,
+                    "recapture_graphs": manifest_recapture,
+                },
+                timeout_s=300.0,
+            )
+            hot_patch_info["swap_elapsed_s"] = round(time.perf_counter() - t_swap0, 3)
+            hot_patch_info["swap_result"] = swap_res
+            if not swap_res.get("ok"):
+                payload_fail = {
+                    "ok": False,
+                    "failure_reason": f"hot_patch direct_swap failed: {swap_res.get('error') or swap_res}",
+                    "engine": "vllm",
+                    "pool": eval_pool,
+                    "mode": "hot_patch",
+                    "primary_metric_ms": None,
+                    "startup": startup_info,
+                    "hot_patch": hot_patch_info,
+                    "evaluated_at": time.time(),
+                }
+                atomic_write_json(result_path, payload_fail)
+                print(f"OIX_METRICS_JSON: {json.dumps(payload_fail, ensure_ascii=False)}")
+                return 1
+            hot_patch_active = True
 
         # 0. Snapshot DSpark Prometheus counters BEFORE Golden + R1-R4 (0.00s extra probe cost!)
         has_spec_cfg = bool(launch_cfg.get("speculative_config"))
@@ -924,12 +990,42 @@ def main() -> int:
                 spec_counters_before,
                 spec_counters_after,
                 ref_path=dspark_ref_file,
-                allow_anchor=_spec_decode_untouched_vs_base(engine_root, exp_dir),
+                allow_anchor=(not hot_patch_active) and _spec_decode_untouched_vs_base(engine_root, exp_dir),
                 min_abs_acc_len=float(launch_cfg.get("dspark_min_abs_acc_len", 2.30)),
                 max_acc_len_drop=float(launch_cfg.get("dspark_max_acc_len_drop", 0.18)),
                 max_rel_drop=float(launch_cfg.get("dspark_max_rel_drop", 0.05)),
                 max_pos0_drop=float(launch_cfg.get("dspark_max_pos0_drop", 0.06)),
             )
+
+        # 3c. If in-process `hot_patch` succeeded, roll back cleanly and run 1 same-process paired baseline pass!
+        if hot_patch_active and rpc_url:
+            t_rb0 = time.perf_counter()
+            rb_res = _post_worker_rpc(
+                rpc_url,
+                {"action": "restore_baseline", "recapture_graphs": hot_patch_info.get("recapture_graphs", True)},
+                timeout_s=300.0,
+            )
+            hot_patch_info["rollback_elapsed_s"] = round(time.perf_counter() - t_rb0, 3)
+            hot_patch_info["rollback_ok"] = bool(rb_res.get("ok", False))
+            hot_patch_active = False
+            if rb_res.get("ok") and matrix_res.get("ok") and not a.quick_smoke:
+                with _exclusive_timing_lock():
+                    paired_res = evaluate_blind_prefill_matrix(
+                        inf_url,
+                        slicer=slicer,
+                        eval_plan=eval_plan,
+                        reps=2,
+                        warmup_reps=1,
+                        bench_max_tokens=bench_max_tok,
+                        jitter_enabled=False,
+                        eval_tag=f"pbase{int(time.time()) % 10000}",
+                    )
+                if paired_res.get("ok") and paired_res.get("geomean_ms") and matrix_res.get("geomean_ms"):
+                    paired_base_ms = float(paired_res["geomean_ms"])
+                    hot_patch_info["paired_baseline_geomean_ms"] = paired_base_ms
+                    hot_patch_info["paired_same_process_speedup"] = round(
+                        paired_base_ms / float(matrix_res["geomean_ms"]), 4
+                    )
 
         # Verify R4 genuinely hit >=85% prefix cache on Production pool whenever /metrics reports counters
         r4_hit_ok = True
@@ -992,6 +1088,7 @@ def main() -> int:
             },
             "metrics": {
                 "prefill_blind_matrix": matrix_res,
+                "hot_patch": hot_patch_info,
                 "engine_tier": engine_metrics,
                 "launch_config": launch_cfg,
             },
@@ -1001,6 +1098,15 @@ def main() -> int:
         print(f"OIX_METRICS_JSON: {json.dumps(payload_out, ensure_ascii=False)}")
         return 0 if overall_ok else 1
     finally:
+        if hot_patch_active and rpc_url:
+            try:
+                _post_worker_rpc(
+                    rpc_url,
+                    {"action": "restore_baseline", "recapture_graphs": hot_patch_info.get("recapture_graphs", True)},
+                    timeout_s=300.0,
+                )
+            except Exception:
+                pass
         if own_cluster is not None:
             own_cluster.stop_all()
 
