@@ -62,6 +62,27 @@ def _cleanup_stale_node_procs() -> None:
             except Exception:
                 pass
         time.sleep(1.5)
+    # Sweep leaked POSIX /dev/shm segments (e.g. 188 GiB Engram shared tables) left by SIGKILL'd workers
+    shm_dir = Path("/dev/shm")
+    if shm_dir.is_dir():
+        removed_bytes = 0
+        removed_cnt = 0
+        for entry in shm_dir.iterdir():
+            if entry.is_file() and any(
+                k in entry.name.lower() for k in ("engram", "vllm", "psm_", "torch_", "nccl", "oix")
+            ):
+                try:
+                    sz = entry.stat().st_size
+                    entry.unlink(missing_ok=True)
+                    removed_bytes += sz
+                    removed_cnt += 1
+                except Exception:
+                    pass
+        if removed_cnt:
+            print(
+                f"[oix-dual-pool] swept {removed_cnt} leaked /dev/shm files ({removed_bytes / (1024**3):.1f} GiB freed)",
+                flush=True,
+            )
 
 
 def _spawn_vmm(oix_root: Path, python_bin: str, sock: Path, numa_node: int, log_file: Path) -> subprocess.Popen:
