@@ -53,7 +53,7 @@ def _cfg_to_vllm_launch_args(
         "gpu_memory_utilization": 0.90,
         "max_num_seqs": 64,
         "numa_bind": True,
-        "numa_bind_nodes": [0],
+        "numa_bind_nodes": [0] * len(serving_gpus),
         "env_overrides": {
             "NCCL_CUMEM_ENABLE": "1",
         },

@@ -30,7 +30,7 @@
   "gpu_memory_utilization": 0.90,
   "max_num_seqs": 64,
   "numa_bind": true,
-  "numa_bind_nodes": [0],
+  "numa_bind_nodes": [0, 0],
   "env_overrides": {
     "NCCL_CUMEM_ENABLE": "1"
   },

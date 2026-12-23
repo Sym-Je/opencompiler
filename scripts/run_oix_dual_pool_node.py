@@ -31,7 +31,7 @@ def _spawn_vmm(oix_root: Path, python_bin: str, sock: Path, numa_node: int, log_
     env = dict(os.environ)
     env["PYTHONPATH"] = f"{oix_root / 'src'}:{env.get('PYTHONPATH', '')}".rstrip(":")
     sock.unlink(missing_ok=True)
-    cmd = [*_numactl_prefix(numa_node), python_bin, str(oix_root / "scripts" / "oix-vmm"), "start", "--foreground", "--socket", str(sock)]
+    cmd = [*_numactl_prefix(numa_node), python_bin, str(oix_root / "scripts" / "oix-vmm"), "serve", "--socket", str(sock)]
     lf = log_file.open("ab")
     return subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT)
 
