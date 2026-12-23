@@ -435,16 +435,24 @@ def verify_long_context_kv_fidelity(
     }
 
 
-def _collect_engine_telemetry(rpc_url: str | None, trace_dir: Path, profile_bs: int = 4) -> dict[str, Any]:
+def _collect_engine_telemetry(
+    rpc_url: str | None,
+    trace_dir: Path,
+    profile_bs: int = 4,
+    *,
+    enable_profile_step: bool = False,
+) -> dict[str, Any]:
     if not rpc_url:
         return {"available": False}
-    graph_audit = _post_worker_rpc(rpc_url, {"action": "audit_graphs"})
-    inductor_info = _post_worker_rpc(rpc_url, {"action": "inductor_radar"})
-    prof = _post_worker_rpc(
-        rpc_url,
-        {"action": "profile_step", "bs": profile_bs, "top_k": 15, "trace_dir": str(trace_dir)},
-        timeout_s=120.0,
-    )
+    graph_audit = _post_worker_rpc(rpc_url, {"action": "audit_graphs"}, timeout_s=15.0)
+    inductor_info = _post_worker_rpc(rpc_url, {"action": "inductor_radar"}, timeout_s=15.0)
+    prof: dict[str, Any] = {}
+    if enable_profile_step:
+        prof = _post_worker_rpc(
+            rpc_url,
+            {"action": "profile_step", "bs": profile_bs, "top_k": 15, "trace_dir": str(trace_dir)},
+            timeout_s=120.0,
+        )
     top_ops = list((prof.get("attribution") or {}).get("top_kernels") or []) if prof.get("ok") else []
     return {
         "available": True,
@@ -674,11 +682,14 @@ def main() -> int:
                 if not is_fast_pool and isinstance(hr, (int, float)) and float(hr) < 0.85:
                     r4_hit_ok = False
 
-        # 4. Collect Engine-Tier CUPTI + inductor_radar + graph audit telemetry
+        # 4. Collect Engine-Tier graph audit + inductor_radar telemetry (skip single-rank profile_step on EP/DP>1)
+        is_multi_rank = int(launch_cfg.get("data_parallel_size", 1)) > 1 or int(launch_cfg.get("tensor_parallel_size", 1)) > 1
+        enable_prof_step = bool(launch_cfg.get("enable_rpc_profile_step", False)) and not is_multi_rank
         engine_metrics = _collect_engine_telemetry(
             rpc_url,
             cand_art_dir / "traces",
             profile_bs=int(launch_cfg.get("profile_bs", 4)),
+            enable_profile_step=enable_prof_step,
         )
 
         primary_metric_ms = matrix_res.get("geomean_ms")
