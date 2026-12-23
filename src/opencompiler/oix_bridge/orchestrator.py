@@ -1,0 +1,347 @@
+"""Multi-`agy` Gemini Neon unattended orchestrator driving OpenInferX `lane-0..N`.
+
+Grafts OpenCompiler's battle-tested multi-agent orchestration (parallel `AgyWorkerSession`,
+transient OAuth/502 retry with jittered backoff, periodic context rotation, shared board
+coordination, and live status dashboard) directly onto OpenInferX's `worktrees/lane-0..N`,
+`oix-submit`, `oix-worker`, `oix-vmm`, and `oix-bench-kernel` (on dedicated spare GPUs).
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import random
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from ..engine.artifacts import atomic_json
+from ..harness.agy_session import AgyWorkerSession, DEFAULT_MODEL
+
+
+def build_oix_lane_prompt(
+    *,
+    worker_id: str,
+    lane_name: str,
+    lane_dir: Path,
+    exp_dir: Path,
+    oix_root: Path,
+    engine_python: str,
+    model_name: str,
+    hardware_desc: str,
+    budget_minutes: int,
+    bench_gpu_id: int | None,
+    playbook_path: Path | None,
+) -> str:
+    bench_note = (
+        f"You have dedicated spare GPU `CUDA_VISIBLE_DEVICES={bench_gpu_id}` for 1-3s isolated kernel micro-benchmarks "
+        f"(`CUDA_VISIBLE_DEVICES={bench_gpu_id} {engine_python} {oix_root}/scripts/oix-bench-kernel --script <bench.py>`) "
+        "without ever contending with the `oix-worker` E2E serving GPUs."
+        if bench_gpu_id is not None
+        else f"Use `{engine_python} {oix_root}/scripts/oix-bench-kernel --script <bench.py>` when GPUs are free."
+    )
+    pb_line = (
+        f"- Optional domain playbook: `{playbook_path}` (read once for hardware/engine reference).\n"
+        if playbook_path is not None and playbook_path.is_file()
+        else ""
+    )
+    return f"""You are `{worker_id}` owning isolated git worktree `{lane_name}` (`{lane_dir}`) in a {budget_minutes}-minute continual inference compilation campaign optimizing **{model_name}** on **{hardware_desc}** using **OpenInferX** (`{oix_root}`).
+
+## Workspace & Execution Contract
+- Your isolated engine worktree (edit & commit here ONLY): `{lane_dir}`
+- Shared experiment directory: `{exp_dir}`
+  - Objective hardware/model/codebase radar: `{exp_dir}/artifacts/baseline_radar.json`
+  - Shared peer findings board (append concise JSONL notes / read before starting): `{exp_dir}/ledger/board.jsonl`
+  - Champion & lineage ledger: `{exp_dir}/ledger/lineage.jsonl`
+  - Evaluation queue receipts: `{exp_dir}/eval_queue/done/<cand_id>.json`
+{pb_line}- Dedicated isolated kernel micro-benchmarking: {bench_note}
+
+## Fast 3-Tier Optimization Loop
+1. **Orient first**: Read `{exp_dir}/ledger/board.jsonl` (tail 30), `{exp_dir}/ledger/lineage.jsonl`, and `{exp_dir}/artifacts/baseline_radar.json`. Check the current Champion commit SHA & latest CUPTI / `inductor_radar` bottlenecks. Sync your lane onto the Champion (`git merge` or `git cherry-pick`) whenever a peer lands a verified win.
+2. **Micro-bench kernels first (~1-3s)**: Before editing full-model code, validate new CUDA C-ABI / Triton / CuTe / P2P kernels in isolation via `oix-bench-kernel` (cold-L2 flush, paired ABBA, `ptxas` register/spill & `sm_103a` SASS PDL audit).
+3. **Edit & commit cleanly inside `{lane_dir}`**:
+   - You own full-stack freedom inside `{lane_dir}`: custom kernels, `torch.compile` / `custom_op` fusions, `inductor_radar` glue-kernel elimination, NVLink EP2/DP2 All2All/AllReduce fusion, mHC / norm / quant / MoE / Attention / Engram overlap, scheduler / launch-gap elimination, and clean `launch_args` tuning.
+   - Keep commits clean and PR-ready for upstream `vllm-maas`! Always `git status` and `git commit -am "<concise message>"` inside `{lane_dir}` before submitting (`oix-submit` rejects dirty worktrees).
+4. **Submit to GPU queue (`oix-vmm` 15-30s warm restart OR 5-8s `hot_patch`)**:
+   ```bash
+   {oix_root}/scripts/oix-submit \\
+     --exp-dir {exp_dir} \\
+     --lane {lane_name} \\
+     --cand-id {lane_name}-<short-id> \\
+     --hypothesis "<one-sentence physical hypothesis>"
+   ```
+   Wait for `{exp_dir}/eval_queue/done/<cand_id>.json`, inspect `primary_metric_ms`, per-regime R1-R4 latencies (`B2_R0`, `B4_R1`, `B8_R2`, `B2_P48K_R3`), `accuracy`, `inductor_radar`, and `oix-diff-profile` (`{oix_root}/scripts/oix-diff-profile --exp-dir {exp_dir} --ref <prev> --cand <cand_id>`).
+5. **Share knowledge**: Append one concise JSONL finding (hypothesis, exact R1-R4 numbers, promoted/rejected reason, next bottleneck) to `{exp_dir}/ledger/board.jsonl` so sibling lanes compound your wins and avoid dead ends.
+
+## Hard Invariants (NEVER Violate)
+- **Strict PD KV-Pool & Numerical Integrity**: NEVER alter KV cache layout/page size/quant format or skip attention/MoE work. Every candidate must pass Golden Sequence + Teacher-Forcing logprob gates.
+- **Production MaaS Generalization (NO Exact-M Overfitting)**: Scoring uses the hidden 4-regime MaaS blind Prefill matrix (`R1 B2 <=2K`, `R2 B4 2K-5K`, `R3 B8 5K-10K chunk boundary`, `R4 B2 48K cached KV + 3.1K suffix`) with per-eval `±63` token jitter and per-rep `+0/+3/+7/+11` prime offsets. Exact-`M` lazy CUDA-graph caches get **0% hit rate** — optimize genuine dynamic-`M` compute, communication, memory traffic, and launch overhead across ALL 4 regimes!
+- **Live MaaS P0-1 Guard**: NEVER enable `--enable-ep-weight-filter` on DSpark models (silently skips 87.5% of draft experts).
+- **No AOT package builds**: Never run `pip install` / `cmake` / `ninja` full builds; use Python/Triton or `openinferx.accel.compile_cache.compile_cuda_cas` for instant C-ABI CUDA kernels.
+"""
+
+
+def _read_oix_progress(exp_dir: Path) -> dict[str, Any]:
+    done_dir = exp_dir / "eval_queue" / "done"
+    pend_dir = exp_dir / "eval_queue" / "pending"
+    run_dir = exp_dir / "eval_queue" / "running"
+    evals = 0
+    ok_count = 0
+    promoted_count = 0
+    best_ms: float | None = None
+    best_cand = "none"
+    if done_dir.is_dir():
+        for fp in done_dir.glob("*.json"):
+            try:
+                rec = (json.loads(fp.read_text(encoding="utf-8"))).get("receipt") or {}
+            except Exception:
+                continue
+            evals += 1
+            if rec.get("ok"):
+                ok_count += 1
+            if rec.get("promoted"):
+                promoted_count += 1
+            pm = rec.get("primary_metric_ms")
+            if rec.get("ok") and isinstance(pm, (int, float)) and float(pm) > 0:
+                if best_ms is None or float(pm) < best_ms:
+                    best_ms = float(pm)
+                    best_cand = str(rec.get("cand_id") or fp.stem)
+    bpath = exp_dir / "ledger" / "board.jsonl"
+    board_posts = (
+        sum(1 for ln in bpath.read_text(encoding="utf-8").splitlines() if ln.strip())
+        if bpath.is_file()
+        else 0
+    )
+    return {
+        "pending": len(list(pend_dir.glob("*.json"))) if pend_dir.is_dir() else 0,
+        "running": len(list(run_dir.glob("*.json"))) if run_dir.is_dir() else 0,
+        "done": evals,
+        "ok": ok_count,
+        "promoted": promoted_count,
+        "best_primary_metric_ms": round(best_ms, 4) if best_ms is not None else None,
+        "best_cand_id": best_cand,
+        "board_posts": board_posts,
+    }
+
+
+def run_oix_campaign(
+    *,
+    exp_dir: Path,
+    oix_root: Path,
+    engine_python: str = "/opt/vllm-venv/bin/python3",
+    model_name: str = "DeepSeek-V4.1-Flash-1214 (vLLM DEP2 + DSpark Prefill)",
+    hardware_desc: str = "4xB300 (GPU 0,1 DEP2 Prefill + GPU 2,3 isolated kernel bench)",
+    num_workers: int = 4,
+    budget_minutes: int = 720,
+    model: str = DEFAULT_MODEL,
+    bench_gpu_ids: tuple[int, ...] = (2, 3),
+    round_timeout_s: float = 1200.0,
+    rotate_context_every: int = 3,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    exp_dir = exp_dir.expanduser().resolve()
+    oix_root = oix_root.expanduser().resolve()
+    exp_cfg_path = exp_dir / "exp_config.json"
+    if not exp_cfg_path.is_file():
+        raise FileNotFoundError(f"OpenInferX exp_config.json not found in {exp_dir}; run oix-init-exp first.")
+    exp_cfg = json.loads(exp_cfg_path.read_text(encoding="utf-8"))
+    lanes_map: dict[str, str] = dict(exp_cfg.get("lanes") or {})
+    lane_names = sorted(lanes_map.keys())[: max(1, int(num_workers))]
+    if not lane_names:
+        raise ValueError(f"No worktree lanes found in {exp_cfg_path}")
+
+    started = time.time()
+    deadline = started + budget_minutes * 60.0
+    summary: dict[str, Any] = {
+        "started_at": started,
+        "deadline_at": deadline,
+        "budget_minutes": budget_minutes,
+        "exp_dir": str(exp_dir),
+        "oix_root": str(oix_root),
+        "lanes": lane_names,
+        "model": model,
+        "workers": {},
+    }
+    if dry_run:
+        summary["dry_run"] = True
+        atomic_json(exp_dir / "oix_campaign_summary.json", summary)
+        return summary
+
+    pb_raw = exp_cfg.get("playbook_path")
+    playbook_path = Path(pb_raw) if pb_raw and Path(pb_raw).is_file() else None
+    status_lock = threading.Lock()
+    worker_live: dict[str, Any] = {}
+
+    def _write_live_status(wid: str, info: dict[str, Any]) -> None:
+        with status_lock:
+            worker_live[wid] = info
+            try:
+                now = time.time()
+                atomic_json(
+                    exp_dir / "oix_campaign_live_status.json",
+                    {
+                        "updated_at": now,
+                        "elapsed_minutes": round((now - started) / 60.0, 2),
+                        "remaining_minutes": round(max(0.0, (deadline - now) / 60.0), 2),
+                        "budget_minutes": budget_minutes,
+                        "model": model,
+                        "progress": _read_oix_progress(exp_dir),
+                        "workers": dict(worker_live),
+                    },
+                )
+            except Exception:
+                pass
+
+    def _lane_worker(idx: int, lane_name: str) -> dict[str, Any]:
+        wid = f"neon-{lane_name}"
+        lane_dir = Path(lanes_map[lane_name]).resolve()
+        sess_dir = exp_dir / "neon_sessions" / wid
+        bench_gpu = bench_gpu_ids[idx % len(bench_gpu_ids)] if bench_gpu_ids else None
+        add_dirs = tuple(p for p in (exp_dir, oix_root, Path("/gpfs/users/jixinpeng/oix-playbooks")) if p.is_dir())
+        session = AgyWorkerSession(
+            sess_dir,
+            lane_dir,
+            worker_id=wid,
+            model=model,
+            add_dirs=add_dirs,
+            extra_env={
+                "OIX_ROOT": str(oix_root),
+                "OIX_EXP_DIR": str(exp_dir),
+                "OIX_LANE": lane_name,
+                "OIX_BENCH_GPU_ID": str(bench_gpu) if bench_gpu is not None else "",
+                "PYTHONPATH": f"{oix_root / 'src'}:{Path(__file__).resolve().parents[2]}",
+            },
+        )
+        base_prompt = build_oix_lane_prompt(
+            worker_id=wid,
+            lane_name=lane_name,
+            lane_dir=lane_dir,
+            exp_dir=exp_dir,
+            oix_root=oix_root,
+            engine_python=engine_python,
+            model_name=model_name,
+            hardware_desc=hardware_desc,
+            budget_minutes=budget_minutes,
+            bench_gpu_id=bench_gpu,
+            playbook_path=playbook_path,
+        )
+        rounds: list[dict[str, Any]] = []
+        rounds_in_conv = 0
+        consecutive_hard_errors = 0
+        session.reset_conversation()
+        time.sleep(idx * 3.0)
+        try:
+            while time.time() < deadline - 45.0:
+                remaining = max(60.0, min(round_timeout_s, deadline - time.time()))
+                if rotate_context_every > 0 and rounds_in_conv >= rotate_context_every:
+                    session.reset_conversation()
+                    rounds_in_conv = 0
+                if not session.has_conversation:
+                    rem_min = max(1, int((deadline - time.time()) // 60))
+                    turn_prompt = (
+                        base_prompt
+                        + f"\n\nSession refresh (~{rem_min} min remaining): inspect `ledger/board.jsonl` "
+                        "and `ledger/lineage.jsonl`, sync onto the current Champion if newer, and attack the "
+                        "next highest-impact Prefill bottleneck across R1-R4."
+                    )
+                else:
+                    turn_prompt = (
+                        "Continue optimizing: inspect your latest `eval_queue/done/` receipt and `ledger/board.jsonl`, "
+                        "run `oix-diff-profile` if needed, iterate on the next highest-impact bottleneck, commit cleanly, "
+                        "and submit via `oix-submit`."
+                    )
+                try:
+                    res = session.run_round(turn_prompt, timeout_s=remaining)
+                except Exception as exc:
+                    res = {
+                        "ok": False,
+                        "exit_code": -1,
+                        "timed_out": False,
+                        "elapsed_s": 0.0,
+                        "event_count": 0,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                rounds.append(res)
+                productive_timeout = bool(res.get("timed_out") and int(res.get("event_count", 0)) >= 5)
+                if res.get("ok") or productive_timeout:
+                    consecutive_hard_errors = 0
+                    rounds_in_conv += 1
+                elif res.get("transient_error"):
+                    consecutive_hard_errors += 1
+                    backoff_s = min(90.0, random.uniform(5.0, 15.0) * min(4, consecutive_hard_errors))
+                    if time.time() + backoff_s < deadline - 45.0:
+                        time.sleep(backoff_s)
+                else:
+                    consecutive_hard_errors += 1
+                    if int(res.get("event_count", 0)) <= 2 or consecutive_hard_errors >= 2:
+                        session.reset_conversation()
+                        rounds_in_conv = 0
+                _write_live_status(
+                    wid,
+                    {
+                        "lane": lane_name,
+                        "bench_gpu": bench_gpu,
+                        "rounds_completed": len(rounds),
+                        "last_ok": bool(res.get("ok")),
+                        "last_elapsed_s": res.get("elapsed_s"),
+                        "last_error": res.get("error"),
+                        "updated_at": time.time(),
+                    },
+                )
+        finally:
+            session.close()
+        return {"worker_id": wid, "lane": lane_name, "rounds": len(rounds)}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(lane_names)) as pool:
+        futs = {pool.submit(_lane_worker, i, ln): ln for i, ln in enumerate(lane_names)}
+        for fut, ln in futs.items():
+            try:
+                summary["workers"][ln] = fut.result()
+            except Exception as exc:
+                summary["workers"][ln] = {"error": f"{type(exc).__name__}: {exc}"}
+
+    summary["ended_at"] = time.time()
+    summary["progress"] = _read_oix_progress(exp_dir)
+    atomic_json(exp_dir / "oix_campaign_summary.json", summary)
+    return summary
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="OpenCompiler -> OpenInferX 4x Gemini Neon Campaign Orchestrator")
+    ap.add_argument("--exp-dir", required=True)
+    ap.add_argument("--oix-root", default="/gpfs/users/jixinpeng/OpenInferX")
+    ap.add_argument("--engine-python", default="/opt/vllm-venv/bin/python3")
+    ap.add_argument("--model-name", default="DeepSeek-V4.1-Flash-1214 (vLLM DEP2 + DSpark Prefill)")
+    ap.add_argument("--hardware-desc", default="4xB300 (GPU 0,1 DEP2 Prefill + GPU 2,3 isolated kernel bench)")
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--budget-minutes", type=int, default=720)
+    ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--bench-gpus", default="2,3")
+    ap.add_argument("--round-timeout-s", type=float, default=1200.0)
+    ap.add_argument("--rotate-context-every", type=int, default=3)
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+
+    bench_ids = tuple(int(x) for x in a.bench_gpus.split(",") if x.strip())
+    res = run_oix_campaign(
+        exp_dir=Path(a.exp_dir),
+        oix_root=Path(a.oix_root),
+        engine_python=a.engine_python,
+        model_name=a.model_name,
+        hardware_desc=a.hardware_desc,
+        num_workers=a.workers,
+        budget_minutes=a.budget_minutes,
+        model=a.model,
+        bench_gpu_ids=bench_ids,
+        round_timeout_s=a.round_timeout_s,
+        rotate_context_every=a.rotate_context_every,
+        dry_run=a.dry_run,
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
