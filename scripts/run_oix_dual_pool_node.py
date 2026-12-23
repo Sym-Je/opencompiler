@@ -79,6 +79,7 @@ def _spawn_pool_worker(
     exp_dir: Path,
     python_bin: str,
     pool: str,
+    queue_pool: str | None = None,
     numa_node: int,
     vmm_sock: Path | None,
     port_offset: int,
@@ -106,6 +107,8 @@ def _spawn_pool_worker(
         "--python-bin",
         python_bin,
     ]
+    if queue_pool:
+        cmd.extend(["--queue-pool", queue_pool])
     if vmm_sock is not None:
         cmd.extend(["--vmm-socket", str(vmm_sock)])
     if escalate_to_pool:
@@ -115,10 +118,11 @@ def _spawn_pool_worker(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Launch OpenInferX Dual-Pool (Fast NUMA-1 + Slow NUMA-0) on 4xB300")
+    ap = argparse.ArgumentParser(description="Launch OpenInferX 4xB300 Workers (Symmetric 2x Prod or Fast+Slow Dual-Pool)")
     ap.add_argument("--exp-dir", type=Path, required=True)
     ap.add_argument("--oix-root", type=Path, default=Path("/gpfs/users/jixinpeng/OpenInferX"))
     ap.add_argument("--python-bin", default="/opt/vllm-venv/bin/python3")
+    ap.add_argument("--mode", choices=("symmetric", "dual-pool"), default="dual-pool")
     ap.add_argument("--slow-gpus", default="0,1")
     ap.add_argument("--fast-gpus", default="2,3")
     ap.add_argument("--slow-numa", type=int, default=0)
@@ -160,31 +164,42 @@ def main() -> int:
             a.fast_vmm_sock.unlink(missing_ok=True)
             print("[oix-dual-pool] VMM disabled (--no-vmm); workers will load directly from local NVMe with full HBM", flush=True)
 
-        print(f"[oix-dual-pool] starting SLOW worker (GPUs={a.slow_gpus}, NUMA={a.slow_numa}, port+0)", flush=True)
-        procs["worker_slow"] = _spawn_pool_worker(
+        if a.mode == "symmetric":
+            w0_pool, w1_pool = "prod0", "prod1"
+            w0_q, w1_q = "default", "default"
+            w1_esc = None
+            print(f"[oix-dual-pool] SYMMETRIC mode: prod0 (GPUs={a.slow_gpus}, NUMA={a.slow_numa}, port+0) + prod1 (GPUs={a.fast_gpus}, NUMA={a.fast_numa}, port+200) -> shared eval_queue/", flush=True)
+        else:
+            w0_pool, w1_pool = "slow", "fast"
+            w0_q, w1_q = None, None
+            w1_esc = "slow"
+            print(f"[oix-dual-pool] DUAL-POOL mode: slow (GPUs={a.slow_gpus}, NUMA={a.slow_numa}, port+0) + fast (GPUs={a.fast_gpus}, NUMA={a.fast_numa}, port+200, escalate->slow)", flush=True)
+
+        procs["worker_0"] = _spawn_pool_worker(
             oix_root=oix_root,
             exp_dir=exp_dir,
             python_bin=a.python_bin,
-            pool="slow",
+            pool=w0_pool,
+            queue_pool=w0_q,
             numa_node=a.slow_numa,
             vmm_sock=slow_vmm_sock,
             port_offset=0,
             escalate_to_pool=None,
             escalate_min_speedup=a.escalate_min_speedup,
-            log_file=log_dir / "worker_slow.log",
+            log_file=log_dir / f"worker_{w0_pool}.log",
         )
-        print(f"[oix-dual-pool] starting FAST worker (GPUs={a.fast_gpus}, NUMA={a.fast_numa}, port+200, escalate->slow)", flush=True)
-        procs["worker_fast"] = _spawn_pool_worker(
+        procs["worker_1"] = _spawn_pool_worker(
             oix_root=oix_root,
             exp_dir=exp_dir,
             python_bin=a.python_bin,
-            pool="fast",
+            pool=w1_pool,
+            queue_pool=w1_q,
             numa_node=a.fast_numa,
             vmm_sock=fast_vmm_sock,
             port_offset=200,
-            escalate_to_pool="slow",
+            escalate_to_pool=w1_esc,
             escalate_min_speedup=a.escalate_min_speedup,
-            log_file=log_dir / "worker_fast.log",
+            log_file=log_dir / f"worker_{w1_pool}.log",
         )
 
         while not stop:
@@ -195,19 +210,19 @@ def main() -> int:
                     time.sleep(5.0)
                     if stop:
                         break
-                    if name == "worker_slow":
+                    if name == "worker_0":
                         procs[name] = _spawn_pool_worker(
                             oix_root=oix_root, exp_dir=exp_dir, python_bin=a.python_bin,
-                            pool="slow", numa_node=a.slow_numa,
+                            pool=w0_pool, queue_pool=w0_q, numa_node=a.slow_numa,
                             vmm_sock=slow_vmm_sock, port_offset=0, escalate_to_pool=None,
-                            escalate_min_speedup=a.escalate_min_speedup, log_file=log_dir / "worker_slow.log",
+                            escalate_min_speedup=a.escalate_min_speedup, log_file=log_dir / f"worker_{w0_pool}.log",
                         )
-                    elif name == "worker_fast":
+                    elif name == "worker_1":
                         procs[name] = _spawn_pool_worker(
                             oix_root=oix_root, exp_dir=exp_dir, python_bin=a.python_bin,
-                            pool="fast", numa_node=a.fast_numa,
-                            vmm_sock=fast_vmm_sock, port_offset=200, escalate_to_pool="slow",
-                            escalate_min_speedup=a.escalate_min_speedup, log_file=log_dir / "worker_fast.log",
+                            pool=w1_pool, queue_pool=w1_q, numa_node=a.fast_numa,
+                            vmm_sock=fast_vmm_sock, port_offset=200, escalate_to_pool=w1_esc,
+                            escalate_min_speedup=a.escalate_min_speedup, log_file=log_dir / f"worker_{w1_pool}.log",
                         )
                     elif name == "vmm_slow":
                         procs[name] = _spawn_vmm(oix_root, a.python_bin, a.slow_vmm_sock, a.slow_numa, log_dir / "vmm_slow.log")

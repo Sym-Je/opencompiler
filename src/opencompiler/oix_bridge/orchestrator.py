@@ -94,36 +94,30 @@ def build_oix_lane_prompt(
   - Objective hardware/model/codebase radar: `{exp_dir}/artifacts/baseline_radar.json`
   - Shared peer findings board (read tail 30 first; append concise JSONL findings): `{exp_dir}/ledger/board.jsonl`
   - Champion & lineage ledger: `{exp_dir}/ledger/lineage.jsonl`
-  - Fast Pool receipts: `{exp_dir}/eval_queue_fast/done/<cand_id>.json`
-  - Slow Pool receipts (Production MaaS Champion authority): `{exp_dir}/eval_queue_slow/done/<cand_id>.json`
+  - Shared evaluation queue receipts (drained in parallel by 2× symmetric 2xB300 Production DEP2+DSpark workers; any verified winner promotes directly to `refs/oix/<exp>/champion`!): `{exp_dir}/eval_queue/done/<cand_id>.json`
 {pb_line}- Local host environment: {bench_note}
 
-## Fast Dual-Pool Optimization Loop
+## Lean High-Throughput Production Optimization Loop
 1. **Orient first**: Read `{exp_dir}/ledger/board.jsonl` (tail 30), `{exp_dir}/ledger/lineage.jsonl` (tail 20), and `{exp_dir}/artifacts/baseline_radar.json`. Check the current Champion commit SHA (`git -C {lane_dir} rev-parse refs/oix/dsv41-vllm-dep2-prefill-dual/champion 2>/dev/null || git -C {lane_dir} rev-parse HEAD`). Whenever a sibling lane promotes a new Champion, rebase/merge it into `{lane_dir}` so wins compound!
 2. **Inspect real `vllm-maas` code & design a physical, high-impact optimization**:
-   - You own full-stack freedom inside `{lane_dir}`: custom Triton / C-ABI CUDA kernels (`openinferx.accel.compile_cache.compile_cuda_cas`), `torch.compile` / `custom_op` fusions, NVLink EP2/DP2 All2All/AllReduce overlap, MLA Sparse Attention & MXFP4 indexer optimizations, Engram CPU-offload overlap, DSpark prefill overhead elimination, V1 `GPUModelRunner` / APC host-prep elimination, and clean `launch_args` tuning.
+   - You own full-stack freedom inside `{lane_dir}`: custom Triton / C-ABI CUDA kernels (`openinferx.accel.compile_cache.compile_cuda_cas`), `torch.compile` / `custom_op` fusions, NVLink EP2/DP2 All2All/AllReduce overlap, MLA Sparse Attention & MXFP4 indexer optimizations, Engram CPU-offload overlap, legitimate DSpark kernel optimizations, V1 `GPUModelRunner` / APC host-prep elimination, and clean `launch_args` tuning.
    - Always check Python syntax locally (`python3 -m py_compile <changed.py>`) and keep commits clean, minimal, and directly PR-ready for upstream `vllm-maas`!
    - Commit cleanly inside `{lane_dir}` (`git status` clean, `git commit -am "<concise message>"`) before submitting (`oix-submit` rejects dirty worktrees).
-3. **Submit to Dual-Pool B300 GPU queues (`--pool fast` for rapid screening, `--pool slow` for Production MaaS Champion promotion)**:
-   - **Fast Pool (`--pool fast`, GPU 2,3 / NUMA-1, Full 40L DEP2 + DSpark, ~45-90s)**: Default screening path! Runs the exact same 40-layer production `DEP2 + DSpark` engine with fast `reps=2` + `8K` prefix. Winning Fast commits (`>=1.015x`) **auto-escalate** their exact git SHA to `slow` pool!
-   - **Slow Pool (`--pool slow`, GPU 0,1 / NUMA-0, Full 40L DEP2 + DSpark + 48K APC + 18K/48K Long-KV Verify, ~145s)**: Production MaaS authority. Submit directly here only for R4 `48K`-prefix-specific edits or final combined Champion verification. Only `slow` pool promotes `refs/oix/<exp>/champion`!
+3. **Submit to the unified Production B300 Queue (`eval_queue/`, drained in parallel by `prod0` GPU 0,1/NUMA-0 + `prod1` GPU 2,3/NUMA-1)**:
+   - Every submission is a full Production MaaS 40L `DEP2 + DSpark (γ=5)` evaluation (NO double Fast→Slow reboot!). Any strictly faster verified candidate promotes directly to `refs/oix/<exp>/champion`!
    ```bash
    PYTHONPATH={oix_root}/src python3 {oix_root}/scripts/oix-submit \\
      --exp-dir {exp_dir} \\
      --lane {lane_name} \\
-     --pool fast \\
      --cand-id {lane_name}-<short-id> \\
      --hypothesis "<one-sentence physical hypothesis>"
    ```
-   Wait until `{exp_dir}/eval_queue_fast/done/<cand_id>.json` appears (poll every 15s up to 600s; note that a restart with code changes uses `oix-vmm` warm weights so total turnaround is ~90-180s). Inspect `receipt.ok`, `receipt.primary_metric_ms`, `receipt.speedup`, `receipt.failure_reason`, per-regime R1-R4 latencies (`B2_R0`, `B4_R1`, `B8_R2`, `B2_P8K_R3` / `B2_P48K_R3`), and `eval_log` if failed.
+   Wait until `{exp_dir}/eval_queue/done/<cand_id>.json` appears (poll every 20s up to 1200s). Inspect `receipt.ok`, `receipt.primary_metric_ms` (4-regime streaming TTFT geomean), `receipt.speedup`, `receipt.promoted`, `receipt.failure_reason`, per-regime R1-R4 latencies (`B2_R0`, `B4_R1`, `B8_R2`, `B2_P48K_R3`), and `accuracy.dspark_spec_fidelity`.
    - If your change regressed or failed, revert (`git reset --hard <prev_sha>`) or fix the root cause before iterating — never stack broken commits!
-4. **Share knowledge**: Append one concise JSONL finding (hypothesis, exact R1-R4 numbers, speedup, promoted/rejected reason, next bottleneck) to `{exp_dir}/ledger/board.jsonl` so sibling lanes compound your wins and avoid dead ends.
+4. **Share knowledge**: Append one concise JSONL finding (hypothesis, exact R1-R4 TTFT numbers, speedup, `acc_len`, promoted/rejected reason, next bottleneck) to `{exp_dir}/ledger/board.jsonl` so sibling lanes compound your wins and avoid dead ends.
 
 ## Hard Invariants (NEVER Violate)
-- **Strict PD KV-Pool & DSpark Speculative Integrity**: NEVER alter KV cache layout/page size/quant format, NEVER skip attention/MoE/indexer work, and **NEVER skip, bypass, or elide DSpark draft context KV precomputation / hidden-state storage based on `max_tokens <= 1`, `kv_transfer_config is None`, or `not prefix_cacheable`**! Production MaaS Prefill is PD-disaggregated and MUST always populate full DSpark context KV for downstream Decode. Every candidate is strictly gated by:
-  1. Golden Sequence + Teacher-Forcing logprob gates;
-  2. `18K` Cold & `48K` Cached-Prefix Long-KV NLL fidelity (`delta <= 0.15`) + R4 `prefix_cache_hit_ratio >= 0.85` (Slow Pool);
-  3. **Layer-4 DSpark Speculative Fidelity Gate (`dspark_spec_fidelity` + `dspark_static_audit`)**: multi-step Prefill→Decode (short + long cold + cached-prefix) Prometheus `acc_len` & `pos0` acceptance-rate regression gate + static ban on `max_tokens <= 1` / `kv_transfer_config is None` shortcuts in `spec_decode/`.
+- **Strict PD Main-KV & Spec-KV Integrity**: NEVER alter KV cache layout/page size/quant format, NEVER skip attention/MoE/indexer work, and NEVER skip/corrupt DSpark Context KV precomputation! Benchmark requests run `max_tokens=2` (scoring pure streaming TTFT while verifying token #2 with DSpark) so both Main-KV (`18K` Cold + `48K` Cached Teacher-Forcing NLL `delta <= 0.15`) and Spec-KV (piggybacked Prometheus `mean_acc_len >= 2.30` & `<= 5%` drop, `pos0` drop `<= 0.06`) are enforced fail-closed on every run.
 - **Production MaaS Generalization (NO Exact-M Overfitting)**: Scoring uses the hidden 4-regime MaaS blind Prefill matrix (`R1 B2 <=2K`, `R2 B4 2K-5K`, `R3 B8 5K-10K chunk boundary`, `R4 B2 48K cached KV + 3.1K suffix`) with per-eval `±63` token jitter and per-rep `+0/+3/+7/+11` prime offsets + fail-closed CV noise gate (`<=2.5%` Slow / `<=5.0%` Fast). Exact-`M` lazy CUDA-graph caches get **0% hit rate** — optimize genuine dynamic-`M` compute, communication, memory traffic, and launch overhead across ALL 4 regimes!
 - **Live MaaS P0-1 Guard**: NEVER enable `--enable-ep-weight-filter` on DSpark models (silently skips 87.5% of draft experts).
 - **No AOT package builds**: Never run `pip install` / `cmake` / `ninja` full builds; use Python/Triton or `openinferx.accel.compile_cache.compile_cuda_cas` for instant C-ABI CUDA kernels.
@@ -178,7 +172,7 @@ def _read_oix_progress(exp_dir: Path) -> dict[str, Any]:
         if bpath.is_file()
         else 0
     )
-    primary = pools_out.get("slow") or pools_out.get("default") or pools_out.get("fast") or {}
+    primary = pools_out.get("default") or pools_out.get("slow") or pools_out.get("fast") or {}
     return {
         "pools": pools_out,
         "best_primary_metric_ms": primary.get("best_primary_metric_ms"),
@@ -309,10 +303,9 @@ def run_oix_campaign(
                     )
                 else:
                     turn_prompt = (
-                        "Continue optimizing: inspect your latest `eval_queue_fast/done/` and `eval_queue_slow/done/` "
-                        "receipts plus `ledger/board.jsonl` and `ledger/lineage.jsonl`, sync onto any newer Champion, "
-                        "iterate on the next highest-impact Prefill bottleneck across R1-R4, commit cleanly, "
-                        "and submit via `oix-submit`."
+                        "Continue optimizing: inspect your latest `eval_queue/done/` receipt plus `ledger/board.jsonl` "
+                        "and `ledger/lineage.jsonl`, sync onto any newer Champion, iterate on the next highest-impact "
+                        "Prefill bottleneck across R1-R4, commit cleanly, and submit via `oix-submit`."
                     )
                 try:
                     res = session.run_round(turn_prompt, timeout_s=remaining)
