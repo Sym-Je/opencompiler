@@ -33,7 +33,8 @@
     "prefill_regimes": [
       {"bs": 2, "tokens": 1291},
       {"bs": 4, "tokens": 3573},
-      {"bs": 8, "tokens": 4877}
+      {"bs": 8, "tokens": 4877},
+      {"bs": 2, "cached_prefix_tokens": 49152, "tokens": 3137}
     ],
     "prefill_length_jitter": 63
   },

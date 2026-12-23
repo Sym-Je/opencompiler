@@ -1041,6 +1041,7 @@ class TestOpenCompilerCore(unittest.TestCase):
                         {"bs": 2, "tokens": 1291},
                         {"bs": 4, "tokens": 3573},
                         {"bs": 8, "tokens": 4877},
+                        {"bs": 2, "cached_prefix_tokens": 4096, "tokens": 517},
                     ],
                     "prefill_length_jitter": 63,
                 },
@@ -1057,30 +1058,33 @@ class TestOpenCompilerCore(unittest.TestCase):
             )
             ok1, res1 = worker.execute_job({"action": "evaluate_candidate", "candidate_id": "c-b1", "bundle_dir": str(bundle)})
             self.assertTrue(ok1, res1)
-            expected_geo = (2.0 * 1.5 * 1.25) ** (1.0 / 3.0)
+            expected_geo = (2.0 * 1.5 * 1.25 * 2.0) ** (1.0 / 4.0)
             self.assertAlmostEqual(res1["speedup"], expected_geo, places=2)
             self.assertTrue(res1["diagnostics"]["candidate"]["blind_multibatch_unaligned"])
-            self.assertEqual(set(res1["diagnostics"]["candidate"]["prefill_regimes_ms"].keys()), {"B2_R0", "B4_R1", "B8_R2"})
+            self.assertEqual(
+                set(res1["diagnostics"]["candidate"]["prefill_regimes_ms"].keys()),
+                {"B2_R0", "B4_R1", "B8_R2", "B2_P4K_R3"},
+            )
 
             # Verify exact A-B-A pairing: b0, cand, b1 saw identical (bs, plen) sequences,
             # while consecutive reps within an arm saw strictly distinct unaligned lengths!
-            # Slice the last 36 calls (excluding one-time _ensure_engine_warmed_up calls).
-            self.assertGreaterEqual(len(seen_calls), 36)
-            eval1_calls = list(seen_calls)[-36:]
-            arm_b0 = [(bs, pl) for _, bs, pl in eval1_calls[:12]]
-            arm_c = [(bs, pl) for _, bs, pl in eval1_calls[12:24]]
-            arm_b1 = [(bs, pl) for _, bs, pl in eval1_calls[24:36]]
+            # 3 arms x (3 cold regimes * 4 passes + 1 prefix-hit regime * (1 prewarm + 4 passes)) = 3 * 17 = 51 calls
+            self.assertGreaterEqual(len(seen_calls), 51)
+            eval1_calls = list(seen_calls)[-51:]
+            arm_b0 = [(bs, pl) for _, bs, pl in eval1_calls[:17]]
+            arm_c = [(bs, pl) for _, bs, pl in eval1_calls[17:34]]
+            arm_b1 = [(bs, pl) for _, bs, pl in eval1_calls[34:51]]
             self.assertEqual(arm_b0, arm_c)
             self.assertEqual(arm_b0, arm_b1)
             # Within b0, regime 0 (BS=2) lengths across warmup, rep1, rep2, rep3 are all distinct!
-            r0_lens = [arm_b0[i * 3][1] for i in range(4)]
+            r0_lens = [arm_b0[i][1] for i in range(4)]
             self.assertEqual(len(set(r0_lens)), 4)
 
             # Second eval samples fresh hidden jittered lengths (anti-overfitting across evals)
             seen_calls.clear()
             ok2, _ = worker.execute_job({"action": "evaluate_candidate", "candidate_id": "c-b2", "bundle_dir": str(bundle)})
             self.assertTrue(ok2)
-            arm2_b0 = [(bs, pl) for _, bs, pl in seen_calls[:12]]
+            arm2_b0 = [(bs, pl) for _, bs, pl in seen_calls[:17]]
             self.assertNotEqual(arm_b0, arm2_b0)
 
     def test_v36_vllm_backend_and_worker_extension(self) -> None:

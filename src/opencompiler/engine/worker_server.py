@@ -64,7 +64,11 @@ def normalize_objective(raw: dict[str, Any] | None = None) -> dict[str, Any]:
     prefill_regimes: list[dict[str, int]] = []
     for item in raw_regimes:
         if isinstance(item, dict) and int(item.get("bs", 0)) > 0 and int(item.get("tokens", 0)) >= 64:
-            prefill_regimes.append({"bs": int(item["bs"]), "tokens": int(item["tokens"])})
+            prefill_regimes.append({
+                "bs": int(item["bs"]),
+                "tokens": int(item["tokens"]),
+                "cached_prefix_tokens": max(0, int(item.get("cached_prefix_tokens", 0))),
+            })
     return {
         "mode": mode,
         "batch_sizes": list(batch_sizes),
@@ -335,6 +339,7 @@ class PersistentTierWorker:
                 "base_tokens": base_tok,
                 "eval_tokens": max(64, base_tok + delta),
                 "offset_tokens": offset,
+                "cached_prefix_tokens": max(0, int(r.get("cached_prefix_tokens", 0))),
             })
         return plan
 
@@ -423,47 +428,90 @@ class PersistentTierWorker:
         if eval_plan:
             jitter_enabled = int(self.objective.get("prefill_length_jitter") or 0) > 0
             rep_offsets = (0, 3, 7, 11, 13, 17, 19) if jitter_enabled else (0, 0, 0, 0, 0, 0, 0)
+            n_reps = max(1, reps)
             per_regime_samples: dict[str, list[float]] = {}
-            for reg_i, reg in enumerate(eval_plan):
-                wp = self._build_regime_prompts(
-                    bs=reg["bs"],
-                    target_tokens=reg["eval_tokens"] + rep_offsets[0],
-                    offset_tokens=reg["offset_tokens"],
-                    rep_idx=0,
-                    reg_idx=reg_i,
-                )
-                self.backend.flush_cache()
-                self.backend.reset_timing()
-                self.backend.run_workload_sample(wp, max_new_tokens=1, collect_logits=False)
+            rep_matrix: list[list[float]] = [[] for _ in range(n_reps)]
+            seq = self._prefill_arm_seq
 
-            for rep_i in range(1, max(1, reps) + 1):
-                r_off = rep_offsets[rep_i % len(rep_offsets)]
-                reg_ms: list[float] = []
-                for reg_i, reg in enumerate(eval_plan):
-                    pf_prompts = self._build_regime_prompts(
-                        bs=reg["bs"],
-                        target_tokens=reg["eval_tokens"] + r_off,
-                        offset_tokens=reg["offset_tokens"],
-                        rep_idx=rep_i,
+            # Run each regime cleanly (supports both 0%-cache cold regimes and MaaS long-context
+            # partial-prefix-cache-hit regimes where `cached_prefix_tokens > 0` pre-warms a long
+            # shared KV prefix once per arm and measures unaligned suffix extensions attending over it).
+            for reg_i, reg in enumerate(eval_plan):
+                cached_pfx = int(reg.get("cached_prefix_tokens") or 0)
+                bs = int(reg["bs"])
+                base_off = int(reg["offset_tokens"])
+                label = f"B{bs}_P{cached_pfx // 1024}K_R{reg_i}" if cached_pfx > 0 else f"B{bs}_R{reg_i}"
+
+                if cached_pfx > 0:
+                    # 1. Pre-populate shared long KV prefix ONCE for this arm (DP-symmetric under DP-Attention)
+                    prefix_prompts = self._build_regime_prompts(
+                        bs=bs,
+                        target_tokens=cached_pfx,
+                        offset_tokens=base_off,
+                        rep_idx=99,
                         reg_idx=reg_i,
                     )
                     self.backend.flush_cache()
                     self.backend.reset_timing()
-                    res = self.backend.run_workload_sample(pf_prompts, max_new_tokens=1, collect_logits=False)
-                    ext_ms = self._extract_extend_ms(res, include_idle=include_idle)
-                    if ext_ms <= 0.0:
-                        ext_ms = float(res.get("median_step_ms") or 0.0)
-                    if ext_ms > 0.0:
-                        reg_ms.append(ext_ms)
-                        label = f"B{reg['bs']}_R{reg_i}"
-                        per_regime_samples.setdefault(label, []).append(ext_ms)
-                    last_meta = {
-                        k: res.get(k)
-                        for k in ("timing_source", "gpu_buckets", "replay_buckets", "token_lock", "forward_modes")
-                    }
+                    self.backend.run_workload_sample(prefix_prompts, max_new_tokens=1, collect_logits=False)
+
+                    # 2. Untimed warmup (rep_idx=0) + timed reps (rep_idx=1..n_reps) with unique non-overlapping suffixes
+                    docs = self._unique_prefill_docs()
+                    for rep_i in range(0, n_reps + 1):
+                        r_off = rep_offsets[rep_i % len(rep_offsets)]
+                        suf_docs = self.backend.slice_prefill_prompts(
+                            docs,
+                            target_tokens=reg["eval_tokens"] + r_off,
+                            offset_tokens=base_off + cached_pfx + rep_i * 31,
+                        )
+                        ext_prompts = [
+                            prefix_prompts[i]
+                            + f" [suf-{seq:06d}-{rep_i:02d}-{i:02d}] "
+                            + suf_docs[i % len(suf_docs)]
+                            for i in range(len(prefix_prompts))
+                        ]
+                        self.backend.reset_timing()
+                        res = self.backend.run_workload_sample(ext_prompts, max_new_tokens=1, collect_logits=False)
+                        if rep_i >= 1:
+                            ext_ms = self._extract_extend_ms(res, include_idle=include_idle)
+                            if ext_ms <= 0.0:
+                                ext_ms = float(res.get("median_step_ms") or 0.0)
+                            if ext_ms > 0.0:
+                                rep_matrix[rep_i - 1].append(ext_ms)
+                                per_regime_samples.setdefault(label, []).append(ext_ms)
+                            last_meta = {
+                                k: res.get(k)
+                                for k in ("timing_source", "gpu_buckets", "replay_buckets", "token_lock", "forward_modes")
+                            }
+                else:
+                    # Cold regime (0% cache): untimed warmup + timed reps with flush_cache() every pass
+                    for rep_i in range(0, n_reps + 1):
+                        r_off = rep_offsets[rep_i % len(rep_offsets)]
+                        pf_prompts = self._build_regime_prompts(
+                            bs=bs,
+                            target_tokens=reg["eval_tokens"] + r_off,
+                            offset_tokens=base_off,
+                            rep_idx=rep_i,
+                            reg_idx=reg_i,
+                        )
+                        self.backend.flush_cache()
+                        self.backend.reset_timing()
+                        res = self.backend.run_workload_sample(pf_prompts, max_new_tokens=1, collect_logits=False)
+                        if rep_i >= 1:
+                            ext_ms = self._extract_extend_ms(res, include_idle=include_idle)
+                            if ext_ms <= 0.0:
+                                ext_ms = float(res.get("median_step_ms") or 0.0)
+                            if ext_ms > 0.0:
+                                rep_matrix[rep_i - 1].append(ext_ms)
+                                per_regime_samples.setdefault(label, []).append(ext_ms)
+                            last_meta = {
+                                k: res.get(k)
+                                for k in ("timing_source", "gpu_buckets", "replay_buckets", "token_lock", "forward_modes")
+                            }
+
+            for reg_ms in rep_matrix:
                 if len(reg_ms) == len(eval_plan):
-                    geo_ms = math.exp(sum(math.log(m) for m in reg_ms) / len(reg_ms))
-                    vals.append(geo_ms)
+                    vals.append(math.exp(sum(math.log(m) for m in reg_ms) / len(reg_ms)))
             last_meta["prefill_regimes_ms"] = {
                 k: round(statistics.median(v), 3) for k, v in per_regime_samples.items() if v
             }
