@@ -15,7 +15,8 @@
   "staged_boot_timeout_s": 720,
   "env": {
     "NCCL_CUMEM_ENABLE": "1",
-    "SGLANG_RAGGED_VERIFY_MODE": "static"
+    "SGLANG_RAGGED_VERIFY_MODE": "static",
+    "SGLANG_ENABLE_COLOCATED_BATCH_GEN": "1"
   },
   "engine_kwargs": {
     "engram_config": {"placement": "cpu"},

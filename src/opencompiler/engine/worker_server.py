@@ -278,6 +278,23 @@ class PersistentTierWorker:
         finally:
             self._set_token_lock("off")
         self._calibrate_baseline_gates()
+        # Pre-warm any long-context cached-prefix Prefill regimes (e.g. 48K cached KV + suffix)
+        # once at startup so long-KV sparse-indexer / attention JIT kernels compile before arm 0.
+        cached_regimes = [
+            r for r in (self.objective.get("prefill_regimes") or [])
+            if isinstance(r, dict) and int(r.get("cached_prefix_tokens") or 0) > 0
+        ]
+        if cached_regimes:
+            plan = [
+                {
+                    "bs": int(r["bs"]),
+                    "eval_tokens": int(r["tokens"]),
+                    "offset_tokens": 0,
+                    "cached_prefix_tokens": int(r["cached_prefix_tokens"]),
+                }
+                for r in cached_regimes
+            ]
+            self._measure_prefill_arm(reps=1, eval_plan=plan)
         self._warmed_up = True
 
     @staticmethod

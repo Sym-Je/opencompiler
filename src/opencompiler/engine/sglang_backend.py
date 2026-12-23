@@ -89,6 +89,10 @@ class SGLangEngineBackend(EngineBackendAdapter):
         if self.enable_dp_attention:
             engine_kwargs["enable_dp_attention"] = True
             engine_kwargs["dp_size"] = self.dp_size if self.dp_size > 1 else self.tp_size
+            # Synchronize batch arrivals across DP ranks via SGLang's SchedulerInputBlocker
+            # (GLOBAL_UNBLOCK_BARRIER) so sequential tokenization never staggers DP0 vs DP1
+            # into asymmetric `idle/0/0` bubbles on small-BS or long-context Prefill cohorts.
+            os.environ.setdefault("SGLANG_ENABLE_COLOCATED_BATCH_GEN", "1")
 
         # Distinct internal ports so Fast (GPU 0..k-1) and Slow (GPU k..2k-1) can co-reside on one multi-GPU node
         engine_kwargs.setdefault("port", 30100 if tier == "fast" else 31100)
