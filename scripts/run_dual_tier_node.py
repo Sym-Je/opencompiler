@@ -82,8 +82,8 @@ def _detect_numa_nodes() -> list[int]:
 
 
 def _cleanup_stale_workers() -> None:
-    """Reap any orphaned run_tier / sglang processes from a prior generation inside this container."""
-    for pat in ("scripts/run_tier.py", "sglang::scheduler", "sglang::detokenizer", "sglang::data_parallel_controller"):
+    """Reap any orphaned run_tier / sglang / vllm processes from a prior generation inside this container."""
+    for pat in ("scripts/run_tier.py", "sglang::scheduler", "sglang::detokenizer", "sglang::data_parallel_controller", "VLLM::EngineCore"):
         subprocess.run(["pkill", "-9", "-f", pat], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(3.0)
 

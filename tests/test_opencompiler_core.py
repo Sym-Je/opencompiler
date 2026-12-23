@@ -1083,6 +1083,113 @@ class TestOpenCompilerCore(unittest.TestCase):
             arm2_b0 = [(bs, pl) for _, bs, pl in seen_calls[:12]]
             self.assertNotEqual(arm_b0, arm2_b0)
 
+    def test_v36_vllm_backend_and_worker_extension(self) -> None:
+        from opencompiler.engine.vllm_backend import VLLMEngineBackend
+        from opencompiler.engine.vllm_worker_ext import OpenCompilerVLLMWorkerExtension, _classify_vllm_step
+
+        # 1. Step classifier accurately distinguishes Prefill vs Decode
+        pf_out = SimpleNamespace(total_num_scheduled_tokens=4096, num_scheduled_tokens={"r0": 4096}, scheduled_new_reqs=["r0"])
+        dc_out = SimpleNamespace(total_num_scheduled_tokens=8, num_scheduled_tokens={"r0": 1, "r1": 1}, scheduled_new_reqs=[])
+        self.assertEqual(_classify_vllm_step(pf_out), ("extend", 1, 4096))
+        self.assertEqual(_classify_vllm_step(dc_out), ("decode", 2, 8))
+
+        # 2. Fake vLLM worker + Fake LLM exercising collective_rpc -> OpenCompilerVLLMWorkerExtension
+        class _FakeParam:
+            def __init__(self, ptr: int) -> None:
+                self._ptr = ptr
+                self.shape = (4, 4)
+                self.dtype = "bfloat16"
+
+            def data_ptr(self) -> int:
+                return self._ptr
+
+        class _FakeVLLMModel:
+            def __init__(self) -> None:
+                self._p = _FakeParam(1001)
+
+            def named_parameters(self):
+                return [("w0", self._p)]
+
+            def forward(self, x):
+                return x + 1
+
+        class _FakeVLLMWorker(OpenCompilerVLLMWorkerExtension):
+            def __init__(self) -> None:
+                self.rank = 0
+                self.model_runner = SimpleNamespace(model=_FakeVLLMModel(), kv_caches=[_FakeParam(2002)])
+
+        class _FakeTokenizer:
+            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                return [ord(c) for c in text]
+
+            def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+                return "".join(chr(i) for i in ids)
+
+        class _FakeLLM:
+            def __init__(self, w: _FakeVLLMWorker) -> None:
+                self.w = w
+                self.flushed = 0
+                self.tok = _FakeTokenizer()
+
+            def collective_rpc(self, method: str, args=()):
+                return [getattr(self.w, method)(*args)]
+
+            def reset_prefix_cache(self) -> None:
+                self.flushed += 1
+
+            def get_tokenizer(self):
+                return self.tok
+
+            def generate(self, prompts, sampling_params=None, use_tqdm=False):
+                # Record simulated extend timing on worker collector
+                self.w._oc_ensure_initialized()
+                is_cand = self.w._oc_slot.snapshot().get("active_candidate_id") != "baseline"
+                self.w._oc_timing.record("extend", len(prompts), 2048, 0.10 if is_cand else 0.15)
+                lp = [{10: SimpleNamespace(logprob=-0.1), 20: SimpleNamespace(logprob=-2.3)}]
+                return [SimpleNamespace(outputs=[SimpleNamespace(logprobs=lp)]) for _ in prompts]
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            fw = _FakeVLLMWorker()
+            fllm = _FakeLLM(fw)
+            vb = VLLMEngineBackend(
+                model_path="/fake/model",
+                tier="fast",
+                tp_size=1,
+                ep_size=2,
+                dp_size=2,
+                cache_dir=tdp / "cache",
+                _llm_override=fllm,
+            )
+            self.assertEqual(vb.info()["backend"], "vllm")
+            sliced = vb.slice_prefill_prompts(["abcdefg" * 50], target_tokens=127, offset_tokens=5)
+            self.assertEqual(len(sliced[0]), 127)
+            vb.flush_cache()
+            self.assertEqual(fllm.flushed, 1)
+
+            # Publish a clean candidate bundle and run transactional direct_swap -> sample -> restore
+            src = tdp / "cand_src"
+            src.mkdir()
+            (src / "forward.py").write_text(
+                "def build(ctx):\n"
+                "    class _C:\n"
+                "        def forward(self, x): return ctx.baseline_forward(x) + 10\n"
+                "    return _C()\n",
+                encoding="utf-8",
+            )
+            pub = publish_bundle(src, tdp / "pub", "c-vllm1")
+            sw = vb.direct_swap(Path(pub["directory"]))
+            self.assertTrue(sw["ok"])
+            self.assertTrue(sw["memory_contract"]["weights_ok"])
+            self.assertTrue(sw["memory_contract"]["kv_pool_ok"])
+            self.assertEqual(fw.model_runner.model.forward(5), 16)
+            samp = vb.run_workload_sample(["hello", "world"], max_new_tokens=1, collect_logits=True)
+            self.assertEqual(len(samp["logits"]), 2)
+            self.assertIn("10", samp["logits"][0])
+            rst = vb.restore_baseline()
+            self.assertTrue(rst["ok"])
+            self.assertEqual(fw.model_runner.model.forward(5), 6)
+
 
 if __name__ == "__main__":
     unittest.main()

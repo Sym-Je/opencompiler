@@ -1,0 +1,42 @@
+{
+  "target": "DeepSeek-V4.1-Flash-1214-2GPU-MaaS-Prefill-DEP2-DSpark",
+  "model_path": "/gpfs/shared_data/DeepSeek-V4.1-Flash-1214",
+  "hardware": "2xB300 (GPU 0,1, NUMA-0 bound inside 4xB300 pod; MaaS-aligned DEP2: TP=2, EP=2, DP-Attn=2, DP-LM-Head, DSpark gamma=5, Engram CPU offload, NCCL_CUMEM_ENABLE=1)",
+  "tiers": ["fast"],
+  "parallelism": {
+    "gpus": 2,
+    "tp_size": 2,
+    "ep_size": 2,
+    "dp_size": 2,
+    "enable_dp_attention": true
+  },
+  "fast_layers": 40,
+  "mem_fraction": 0.90,
+  "staged_boot_timeout_s": 720,
+  "env": {
+    "NCCL_CUMEM_ENABLE": "1",
+    "SGLANG_RAGGED_VERIFY_MODE": "static"
+  },
+  "engine_kwargs": {
+    "engram_config": {"placement": "cpu"},
+    "enable_dp_lm_head": true,
+    "max_running_requests": 64,
+    "speculative_algorithm": "DSPARK",
+    "speculative_dspark_block_size": 5,
+    "cuda_graph_bs_decode": [1, 2, 4, 8]
+  },
+  "objective": {
+    "mode": "prefill",
+    "skip_decode_timing": true,
+    "decode_min_speedup": 0.0,
+    "context_len": 4096,
+    "prefill_regimes": [
+      {"bs": 2, "tokens": 1291},
+      {"bs": 4, "tokens": 3573},
+      {"bs": 8, "tokens": 4877}
+    ],
+    "prefill_length_jitter": 63
+  },
+  "sglang_source_root": "/gpfs/users/jixinpeng/opencompiler/runtime/sglang_src",
+  "campaign_name": "deepseek_v41_2gpu_prefill_maas_dep2"
+}

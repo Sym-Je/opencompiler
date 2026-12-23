@@ -1,0 +1,60 @@
+{
+  "target": "DeepSeek-V4.1-Flash-1214-2GPU-vLLM-MaaS-Prefill-DEP2",
+  "engine_backend": "vllm",
+  "container_image": "harbor.local.clusters/bp/vllm-dsv41:c25a1cb2-b300-sm103-dynamo",
+  "model_path": "/gpfs/shared_data/DeepSeek-V4.1-Flash-1214",
+  "hardware": "2xB300 (GPU 0,1, NUMA-0 bound inside 4xB300 pod; 1:1 live MaaS dsv41-prefill-live-deploy.yaml DEP2: DP=2, TP=1, EP=2, flashinfer_nvlink_one_sided, DSpark gamma=5, Engram CPU offload; P0-1 fixed: no --enable-ep-weight-filter)",
+  "tiers": ["fast"],
+  "parallelism": {
+    "gpus": 2,
+    "tp_size": 1,
+    "ep_size": 2,
+    "dp_size": 2,
+    "enable_dp_attention": true
+  },
+  "fast_layers": 40,
+  "mem_fraction": 0.90,
+  "staged_boot_timeout_s": 720,
+  "env": {
+    "NCCL_CUMEM_ENABLE": "1",
+    "HF_HUB_OFFLINE": "1",
+    "TRANSFORMERS_OFFLINE": "1",
+    "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR": "/gpfs/shared_data/maas-cache/deepseek-v41-flash-dynamo/cu130-pt214-sm103/flashinfer-autotune",
+    "VLLM_TRITON_AUTOTUNE_CACHE_DIR": "/gpfs/shared_data/maas-cache/deepseek-v41-flash-dynamo/cu130-pt214-sm103/triton-autotune"
+  },
+  "engine_kwargs": {
+    "all2all_backend": "flashinfer_nvlink_one_sided",
+    "attention_config": {
+      "backend": "FLASHINFER_MLA_SPARSE_DSV41",
+      "indexer_kv_dtype": "mxfp4",
+      "indexer_sparse_logits": true
+    },
+    "kv_cache_dtype": "fp8",
+    "speculative_config": {
+      "method": "dspark",
+      "num_speculative_tokens": 5
+    },
+    "kernel_config": {
+      "enable_flashinfer_autotune": true
+    },
+    "engram_config": {
+      "cpu_offload": true,
+      "dp_shared_memory": true
+    },
+    "max_num_seqs": 64
+  },
+  "objective": {
+    "mode": "prefill",
+    "skip_decode_timing": true,
+    "decode_min_speedup": 0.0,
+    "context_len": 4096,
+    "prefill_regimes": [
+      {"bs": 2, "tokens": 1291},
+      {"bs": 4, "tokens": 3573},
+      {"bs": 8, "tokens": 4877}
+    ],
+    "prefill_length_jitter": 63
+  },
+  "sglang_source_root": "/opt/vllm-venv/lib/python3.12/site-packages/vllm",
+  "campaign_name": "deepseek_v41_2gpu_prefill_vllm_maas_dep2"
+}

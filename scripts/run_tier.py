@@ -11,6 +11,7 @@ from pathlib import Path
 os.umask(0o000)
 
 from opencompiler.engine.sglang_backend import SGLangEngineBackend
+from opencompiler.engine.vllm_backend import VLLMEngineBackend
 from opencompiler.engine.worker_server import PersistentTierWorker
 
 DEFAULT_PROMPTS = [
@@ -35,16 +36,19 @@ def main() -> int:
     p.add_argument("--prompts-json", type=Path, default=None)
     p.add_argument("--repetitions", type=int, default=5)
     p.add_argument("--max-new-tokens", type=int, default=32)
-    p.add_argument("--config", type=Path, default=None, help="Optional campaign config.json to load `objective` & `engine_kwargs`")
+    p.add_argument("--config", type=Path, default=None, help="Optional campaign config.json to load `objective`, `engine_backend` & `engine_kwargs`")
+    p.add_argument("--backend", choices=("auto", "sglang", "vllm"), default="auto", help="Inference engine backend")
     p.add_argument("--objective-json", default=None, help="Optional JSON override for workload `objective`")
-    p.add_argument("--engine-kwargs-json", default=None, help="Optional JSON override for extra SGLang engine kwargs (e.g. engram_config)")
+    p.add_argument("--engine-kwargs-json", default=None, help="Optional JSON override for extra engine kwargs (e.g. engram_config)")
     a = p.parse_args()
 
     objective = None
     engine_kwargs: dict[str, object] = {}
+    cfg_backend = "sglang"
     if a.config and a.config.is_file():
         cfg_data = json.loads(a.config.read_text(encoding="utf-8"))
         objective = cfg_data.get("objective")
+        cfg_backend = str(cfg_data.get("engine_backend") or "sglang").lower()
         if isinstance(cfg_data.get("engine_kwargs"), dict):
             engine_kwargs.update(cfg_data["engine_kwargs"])
     if a.objective_json:
@@ -57,17 +61,30 @@ def main() -> int:
         if a.prompts_json and a.prompts_json.is_file()
         else list(DEFAULT_PROMPTS)
     )
-    backend = SGLangEngineBackend(
-        model_path=a.model_path,
-        tier=a.tier,
-        tp_size=a.tp_size,
-        ep_size=a.ep_size,
-        dp_size=a.dp_size,
-        enable_dp_attention=a.enable_dp_attention,
-        fast_num_layers=a.fast_layers,
-        mem_fraction_static=a.mem_fraction,
-        extra_engine_kwargs=engine_kwargs or None,
-    )
+    eff_backend = cfg_backend if a.backend == "auto" else a.backend
+    if eff_backend == "vllm":
+        backend = VLLMEngineBackend(
+            model_path=a.model_path,
+            tier=a.tier,
+            tp_size=a.tp_size,
+            ep_size=a.ep_size,
+            dp_size=a.dp_size,
+            enable_dp_attention=a.enable_dp_attention,
+            mem_fraction_static=a.mem_fraction,
+            extra_engine_kwargs=engine_kwargs or None,
+        )
+    else:
+        backend = SGLangEngineBackend(
+            model_path=a.model_path,
+            tier=a.tier,
+            tp_size=a.tp_size,
+            ep_size=a.ep_size,
+            dp_size=a.dp_size,
+            enable_dp_attention=a.enable_dp_attention,
+            fast_num_layers=a.fast_layers,
+            mem_fraction_static=a.mem_fraction,
+            extra_engine_kwargs=engine_kwargs or None,
+        )
     worker = PersistentTierWorker(
         a.runtime_dir,
         a.tier,
