@@ -80,7 +80,7 @@ def _spawn_pool_worker(
     python_bin: str,
     pool: str,
     numa_node: int,
-    vmm_sock: Path,
+    vmm_sock: Path | None,
     port_offset: int,
     escalate_to_pool: str | None,
     escalate_min_speedup: float,
@@ -88,7 +88,11 @@ def _spawn_pool_worker(
 ) -> subprocess.Popen:
     env = dict(os.environ)
     env["OIX_BASE_PORT_OFFSET"] = str(port_offset)
-    env["OIX_VMM_CUSTODY_SOCK"] = str(vmm_sock)
+    if vmm_sock is not None:
+        env["OIX_VMM_CUSTODY_SOCK"] = str(vmm_sock)
+    else:
+        env.pop("OIX_VMM_CUSTODY_SOCK", None)
+        env.pop("IM_VMM_CUSTODY_SOCK", None)
     env["PYTHONPATH"] = f"{oix_root / 'src'}:{env.get('PYTHONPATH', '')}".rstrip(":")
     cmd = [
         *_numactl_prefix(numa_node),
@@ -101,9 +105,9 @@ def _spawn_pool_worker(
         "--loop",
         "--python-bin",
         python_bin,
-        "--vmm-socket",
-        str(vmm_sock),
     ]
+    if vmm_sock is not None:
+        cmd.extend(["--vmm-socket", str(vmm_sock)])
     if escalate_to_pool:
         cmd.extend(["--escalate-to-pool", escalate_to_pool, "--escalate-min-speedup", str(escalate_min_speedup)])
     lf = log_file.open("ab")
@@ -143,12 +147,18 @@ def main() -> int:
 
     try:
         _cleanup_stale_node_procs()
+        slow_vmm_sock: Path | None = a.slow_vmm_sock if a.enable_vmm else None
+        fast_vmm_sock: Path | None = a.fast_vmm_sock if a.enable_vmm else None
         if a.enable_vmm:
             print(f"[oix-dual-pool] starting slow VMM ({a.slow_vmm_sock}) on NUMA={a.slow_numa}", flush=True)
             procs["vmm_slow"] = _spawn_vmm(oix_root, a.python_bin, a.slow_vmm_sock, a.slow_numa, log_dir / "vmm_slow.log")
             print(f"[oix-dual-pool] starting fast VMM ({a.fast_vmm_sock}) on NUMA={a.fast_numa}", flush=True)
             procs["vmm_fast"] = _spawn_vmm(oix_root, a.python_bin, a.fast_vmm_sock, a.fast_numa, log_dir / "vmm_fast.log")
             time.sleep(3.0)
+        else:
+            a.slow_vmm_sock.unlink(missing_ok=True)
+            a.fast_vmm_sock.unlink(missing_ok=True)
+            print("[oix-dual-pool] VMM disabled (--no-vmm); workers will load directly from local NVMe with full HBM", flush=True)
 
         print(f"[oix-dual-pool] starting SLOW worker (GPUs={a.slow_gpus}, NUMA={a.slow_numa}, port+0)", flush=True)
         procs["worker_slow"] = _spawn_pool_worker(
@@ -157,7 +167,7 @@ def main() -> int:
             python_bin=a.python_bin,
             pool="slow",
             numa_node=a.slow_numa,
-            vmm_sock=a.slow_vmm_sock,
+            vmm_sock=slow_vmm_sock,
             port_offset=0,
             escalate_to_pool=None,
             escalate_min_speedup=a.escalate_min_speedup,
@@ -170,7 +180,7 @@ def main() -> int:
             python_bin=a.python_bin,
             pool="fast",
             numa_node=a.fast_numa,
-            vmm_sock=a.fast_vmm_sock,
+            vmm_sock=fast_vmm_sock,
             port_offset=200,
             escalate_to_pool="slow",
             escalate_min_speedup=a.escalate_min_speedup,
@@ -189,14 +199,14 @@ def main() -> int:
                         procs[name] = _spawn_pool_worker(
                             oix_root=oix_root, exp_dir=exp_dir, python_bin=a.python_bin,
                             pool="slow", numa_node=a.slow_numa,
-                            vmm_sock=a.slow_vmm_sock, port_offset=0, escalate_to_pool=None,
+                            vmm_sock=slow_vmm_sock, port_offset=0, escalate_to_pool=None,
                             escalate_min_speedup=a.escalate_min_speedup, log_file=log_dir / "worker_slow.log",
                         )
                     elif name == "worker_fast":
                         procs[name] = _spawn_pool_worker(
                             oix_root=oix_root, exp_dir=exp_dir, python_bin=a.python_bin,
                             pool="fast", numa_node=a.fast_numa,
-                            vmm_sock=a.fast_vmm_sock, port_offset=200, escalate_to_pool="slow",
+                            vmm_sock=fast_vmm_sock, port_offset=200, escalate_to_pool="slow",
                             escalate_min_speedup=a.escalate_min_speedup, log_file=log_dir / "worker_fast.log",
                         )
                     elif name == "vmm_slow":
