@@ -140,6 +140,7 @@ def _spawn_pool_worker(
     commit_cooldown_min: float = 0.0,
     holdout_config_json: str | None = None,
     confirm_promotion: bool = False,
+    blue_green_hot_default: str | None = None,
     log_file: Path,
 ) -> subprocess.Popen:
     env = dict(os.environ)
@@ -172,6 +173,8 @@ def _spawn_pool_worker(
         cmd.extend(["--holdout-config-json", holdout_config_json])
     if confirm_promotion:
         cmd.append("--confirm-promotion")
+    if blue_green_hot_default:
+        cmd.extend(["--blue-green-hot-default", blue_green_hot_default])
     if vmm_sock is not None:
         cmd.extend(["--vmm-socket", str(vmm_sock)])
     lf = log_file.open("ab")
@@ -235,12 +238,14 @@ def main() -> int:
         w0_modes: str | None = None
         w1_modes: str | None = None
         w0_cd: float = 0.0
+        bg_hot_default: str | None = None
         spawn_w1 = True
         if a.mode == "hot-promote":
             w0_pool, w1_pool = "prod0", "prod1"
             w0_q, w1_q = "default", "default"
-            w0_modes, w1_modes = "commit,hot_patch", "hot_patch"
-            print(f"[oix-dual-pool] HOT+PROMOTE mode: prod0 PROMOTE (GPUs={a.slow_gpus}, NUMA={a.slow_numa}, port+0, modes={w0_modes}) + prod1 HOT (GPUs={a.fast_gpus}, NUMA={a.fast_numa}, port+200, modes={w1_modes}) -> shared eval_queue/", flush=True)
+            # Symmetric 2xDEP2 pools use Blue-Green Hot<->Promote role swap (0s handover on Champion promotion).
+            bg_hot_default = "prod1"
+            print(f"[oix-dual-pool] HOT+PROMOTE BLUE-GREEN mode: prod0 (GPUs={a.slow_gpus}, NUMA={a.slow_numa}, port+0) <-> prod1 (GPUs={a.fast_gpus}, NUMA={a.fast_numa}, port+200), initial_hot={bg_hot_default}, confirm_promotion={a.confirm_promotion} -> shared eval_queue/", flush=True)
         elif a.mode == "single-pool":
             w0_pool, w1_pool = "prod0", "prod1"
             w0_q, w1_q = "default", None
@@ -265,6 +270,7 @@ def main() -> int:
             commit_cooldown_min=w0_cd,
             holdout_config_json=a.holdout_config_json,
             confirm_promotion=a.confirm_promotion,
+            blue_green_hot_default=bg_hot_default,
             log_file=log_dir / f"worker_{w0_pool}.log",
         )
         if spawn_w1:
@@ -279,7 +285,8 @@ def main() -> int:
                 port_offset=200,
                 allowed_modes=w1_modes,
                 holdout_config_json=a.holdout_config_json,
-                confirm_promotion=(a.confirm_promotion and w1_modes != "hot_patch"),
+                confirm_promotion=a.confirm_promotion,
+                blue_green_hot_default=bg_hot_default,
                 log_file=log_dir / f"worker_{w1_pool}.log",
             )
 
@@ -299,6 +306,7 @@ def main() -> int:
                             allowed_modes=w0_modes, commit_cooldown_min=w0_cd,
                             holdout_config_json=a.holdout_config_json,
                             confirm_promotion=a.confirm_promotion,
+                            blue_green_hot_default=bg_hot_default,
                             log_file=log_dir / f"worker_{w0_pool}.log",
                         )
                     elif name == "worker_1":
@@ -308,7 +316,8 @@ def main() -> int:
                             vmm_sock=fast_vmm_sock, port_offset=200,
                             allowed_modes=w1_modes,
                             holdout_config_json=a.holdout_config_json,
-                            confirm_promotion=(a.confirm_promotion and w1_modes != "hot_patch"),
+                            confirm_promotion=a.confirm_promotion,
+                            blue_green_hot_default=bg_hot_default,
                             log_file=log_dir / f"worker_{w1_pool}.log",
                         )
                     elif name == "vmm_slow":
