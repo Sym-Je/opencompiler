@@ -139,6 +139,7 @@ def _spawn_pool_worker(
     allowed_modes: str | None = None,
     commit_cooldown_min: float = 0.0,
     holdout_config_json: str | None = None,
+    confirm_promotion: bool = False,
     log_file: Path,
 ) -> subprocess.Popen:
     env = dict(os.environ)
@@ -169,6 +170,8 @@ def _spawn_pool_worker(
         cmd.extend(["--commit-cooldown-min", str(commit_cooldown_min)])
     if holdout_config_json:
         cmd.extend(["--holdout-config-json", holdout_config_json])
+    if confirm_promotion:
+        cmd.append("--confirm-promotion")
     if vmm_sock is not None:
         cmd.extend(["--vmm-socket", str(vmm_sock)])
     lf = log_file.open("ab")
@@ -183,6 +186,8 @@ def main() -> int:
     ap.add_argument("--mode", choices=("hot-promote", "symmetric", "single-pool"), default="hot-promote")
     ap.add_argument("--commit-cooldown-min", type=float, default=0.0, help="Cooldown minutes between cold commits in single-pool mode")
     ap.add_argument("--holdout-config-json", default=None, help="Hidden holdout JSON passed strictly to oix-worker (never stored in agent-readable exp_config.json)")
+    ap.add_argument("--confirm-promotion", action="store_true", default=True, help="Run in-place 25s confirm re-run before promoting a new Champion")
+    ap.add_argument("--no-confirm-promotion", dest="confirm_promotion", action="store_false")
     ap.add_argument("--slow-gpus", default="0,1")
     ap.add_argument("--fast-gpus", default="2,3")
     ap.add_argument("--slow-numa", type=int, default=0)
@@ -259,6 +264,7 @@ def main() -> int:
             allowed_modes=w0_modes,
             commit_cooldown_min=w0_cd,
             holdout_config_json=a.holdout_config_json,
+            confirm_promotion=a.confirm_promotion,
             log_file=log_dir / f"worker_{w0_pool}.log",
         )
         if spawn_w1:
@@ -273,6 +279,7 @@ def main() -> int:
                 port_offset=200,
                 allowed_modes=w1_modes,
                 holdout_config_json=a.holdout_config_json,
+                confirm_promotion=(a.confirm_promotion and w1_modes != "hot_patch"),
                 log_file=log_dir / f"worker_{w1_pool}.log",
             )
 
@@ -291,6 +298,7 @@ def main() -> int:
                             vmm_sock=slow_vmm_sock, port_offset=0,
                             allowed_modes=w0_modes, commit_cooldown_min=w0_cd,
                             holdout_config_json=a.holdout_config_json,
+                            confirm_promotion=a.confirm_promotion,
                             log_file=log_dir / f"worker_{w0_pool}.log",
                         )
                     elif name == "worker_1":
@@ -300,6 +308,7 @@ def main() -> int:
                             vmm_sock=fast_vmm_sock, port_offset=200,
                             allowed_modes=w1_modes,
                             holdout_config_json=a.holdout_config_json,
+                            confirm_promotion=(a.confirm_promotion and w1_modes != "hot_patch"),
                             log_file=log_dir / f"worker_{w1_pool}.log",
                         )
                     elif name == "vmm_slow":

@@ -873,7 +873,7 @@ def run_holdout_replay_gate(
         if not violations and ref_p50 > 0 and p50 < ref_p50:
             atomic_write_json(ref_path, cur)
 
-    return {
+    res = {
         "ok": len(violations) == 0,
         "skipped": False,
         "anchored": anchored,
@@ -883,6 +883,16 @@ def run_holdout_replay_gate(
         "dspark_large_sample": dspark_holdout,
         "reason": "; ".join(violations),
     }
+    # Write detailed holdout audit strictly to private log path (never leaking holdout traces into agent eval.log).
+    priv_log = os.environ.get("OIX_HOLDOUT_LOG_PATH", "").strip()
+    if priv_log:
+        try:
+            lp = Path(priv_log)
+            lp.parent.mkdir(parents=True, exist_ok=True)
+            lp.write_text(json.dumps({"summary": res, "num_prompts": len(prompts)}, indent=2) + "\n", encoding="utf-8")
+        except Exception:
+            pass
+    return res
 
 
 def _collect_engine_telemetry(
@@ -1396,8 +1406,19 @@ def main() -> int:
         if not holdout_gate.get("ok", True):
             fail_reasons.append(str(holdout_gate.get("reason") or "holdout_gate_failed"))
 
+        only_cv_noisy = bool(
+            not cv_gate_ok
+            and acc_gate.get("ok", False)
+            and long_ctx_kv_gate.get("ok", False)
+            and dspark_spec_gate.get("ok", False)
+            and matrix_res.get("ok", False)
+            and r4_hit_ok
+            and hp_rollback_ok
+        )
         payload_out = {
             "ok": overall_ok,
+            "status": "infra_contaminated" if only_cv_noisy else ("passed" if overall_ok else "rejected"),
+            "infra_contaminated": only_cv_noisy,
             "cluster_needs_restart": not hp_rollback_ok,
             "failure_reason": "; ".join(fail_reasons),
             "engine": "vllm",
