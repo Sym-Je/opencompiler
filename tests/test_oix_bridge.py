@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -456,6 +457,88 @@ class TestOixBridge(unittest.TestCase):
             r_spec_fail = _run([80.0, 88.0, 95.0, 175.0], acc_toks=720.0, pos0_acc=296.0)
             self.assertFalse(r_spec_fail["ok"])
             self.assertIn("holdout_dspark_acc_len_regressed", r_spec_fail["reason"])
+
+    def test_blind_eval_cascade_early_stop_skips_matrix_and_rolls_back_hot_patch(self) -> None:
+        """Cascade Early-Stop: golden accuracy failure skips 4-regime blind matrix & paired baseline while still rolling back hot_patch."""
+        import opencompiler.oix_bridge.eval_vllm_prefill_blind as ev_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            exp_dir = root / "exp"
+            art_dir = exp_dir / "artifacts" / "cand-bad-acc"
+            art_dir.mkdir(parents=True)
+            result_json = art_dir / "eval_metrics.json"
+            bundle_dir = root / "bundle"
+            bundle_dir.mkdir()
+            (bundle_dir / "manifest.json").write_text(json.dumps({"entrypoint": "patch.py"}), encoding="utf-8")
+            (bundle_dir / "patch.py").write_text("def build(ctx): return None\n", encoding="utf-8")
+
+            # Seed golden_ref & attached startup json for resident hot_patch cluster.
+            (exp_dir / "artifacts" / "golden_ref_prod1.json").write_text(
+                json.dumps({"outputs": ["correct output"], "logprobs": []}), encoding="utf-8"
+            )
+            attached = root / "attached.json"
+            attached.write_text(
+                json.dumps({
+                    "ok": True,
+                    "inference_url": "http://127.0.0.1:8000",
+                    "worker_rpc_urls": {"vllm-0": "http://127.0.0.1:18000"},
+                }),
+                encoding="utf-8",
+            )
+
+            rpc_calls: list[dict] = []
+            apc_resets = {"n": 0}
+            matrix_calls = {"n": 0}
+            long_kv_calls = {"n": 0}
+
+            def _fake_rpc(_url, payload, **_kw):
+                rpc_calls.append(dict(payload))
+                if payload.get("action") == "status":
+                    return {"ok": True, "generation": 1, "retired": False, "active_candidate_id": None}
+                return {"ok": True, "generation": 2}
+
+            env_patch = {
+                "OIX_EXP_DIR": str(exp_dir),
+                "OIX_CAND_ID": "cand-bad-acc",
+                "OIX_CAND_ARTIFACT_DIR": str(art_dir),
+                "OIX_EVAL_RESULT_JSON": str(result_json),
+                "OIX_PD_ATTACHED_STARTUP_JSON": str(attached),
+                "OIX_EVAL_POOL": "prod1",
+                "OIX_EVAL_MODE": "hot_patch",
+                "OIX_EVAL_SUITE": "core",
+                "OIX_HOT_PATCH_BUNDLE_DIR": str(bundle_dir),
+                "OIX_HOT_PATCH_CAND_ID": "cand-bad-acc",
+                "OIX_LAUNCH_ARGS_JSON": json.dumps({"model_path": "/tmp/mock-model", "mode": "colocated"}),
+            }
+            with (
+                mock.patch.dict(os.environ, env_patch, clear=False),
+                mock.patch.object(ev_mod, "_post_worker_rpc", side_effect=_fake_rpc),
+                mock.patch.object(ev_mod, "_reset_vllm_prefix_cache", side_effect=lambda *_a, **_k: apc_resets.__setitem__("n", apc_resets["n"] + 1) or {"ok": True}),
+                mock.patch.object(ev_mod, "run_http_open_loop_bench", return_value={"ok": True, "outputs": ["corrupted garbage"]}),
+                mock.patch.object(ev_mod, "run_http_teacher_forcing_probe", return_value={"ok": False, "logprobs": []}),
+                mock.patch.object(ev_mod, "verify_sequence_accuracy_gate", return_value={"ok": False, "violations": ["exact_match=0.0"]}),
+                mock.patch.object(ev_mod, "verify_long_context_kv_fidelity", side_effect=lambda *a, **k: long_kv_calls.__setitem__("n", long_kv_calls["n"] + 1) or {"ok": True}),
+                mock.patch.object(ev_mod, "evaluate_blind_prefill_matrix", side_effect=lambda *a, **k: matrix_calls.__setitem__("n", matrix_calls["n"] + 1) or {"ok": True, "geomean_ms": 100.0}),
+                mock.patch("sys.argv", ["eval_vllm_prefill_blind.py"]),
+            ):
+                rc = ev_mod.main()
+
+            self.assertEqual(rc, 1)
+            self.assertEqual(matrix_calls["n"], 0)  # Skipped BOTH 4-regime blind matrix AND paired baseline!
+            self.assertEqual(long_kv_calls["n"], 0)  # Skipped long-context KV check!
+            actions = [c.get("action") for c in rpc_calls]
+            self.assertIn("direct_swap", actions)
+            self.assertIn("restore_baseline", actions)  # Hot-patch MUST still roll back cleanly!
+            self.assertGreaterEqual(apc_resets["n"], 2)  # Post-swap + post-rollback APC resets!
+
+            out = json.loads(result_json.read_text(encoding="utf-8"))
+            self.assertFalse(out["ok"])
+            self.assertEqual(out["status"], "rejected")
+            self.assertEqual(out["failure_reason"], "golden_sequence_accuracy_failed")
+            self.assertTrue(out["metrics"]["prefill_blind_matrix"]["skipped"])
+            self.assertTrue(out["metrics"]["hot_patch"]["rollback_ok"])
+            self.assertIsNone(out["primary_metric_ms"])
 
 
 if __name__ == "__main__":

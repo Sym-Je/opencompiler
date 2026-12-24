@@ -1152,78 +1152,87 @@ def main() -> int:
             if acc_gate.get("ok") and cand_outs:
                 atomic_write_json(golden_ref_file, {"outputs": cand_outs, "logprobs": cand_lps or []})
 
-        # 2. Load resident tokenizer (for exact token-level slicing without BPE drift)
-        tok = None
-        try:
-            from transformers import AutoTokenizer
-
-            tok = AutoTokenizer.from_pretrained(launch_cfg["model_path"], trust_remote_code=True)
-        except Exception:
-            tok = None
-
-        slicer = BlindPromptSlicer(_load_corpus_docs(a.prompts_json), tokenizer=tok)
-
-        # 2b. Layer-2 Real-Workload Long-Context Cold (>16K) + 48K Cached-Prefix KV Fidelity Gate (Slow/default pool)
+        # 2. Cascade Early-Stop: if golden accuracy already failed (~1.5s), skip tokenizer, long-ctx KV,
+        #    and the ~20s 4-regime blind matrix + paired baseline (still rolling back hot_patch cleanly below!).
+        acc_ok = bool(acc_gate.get("ok", False))
         long_ctx_kv_gate: dict[str, Any] = {"ok": True, "skipped": True, "pool": eval_pool}
-        if not is_fast_pool and not a.quick_smoke and bool(launch_cfg.get("enable_long_ctx_kv_verify", True)):
-            ref_file = (
-                (exp_dir / "artifacts" / "slow_long_ctx_kv_ref.json")
-                if exp_dir is not None
-                else (cand_art_dir / "slow_long_ctx_kv_ref.json")
-            )
-            long_ctx_kv_gate = verify_long_context_kv_fidelity(
-                inf_url,
-                slicer=slicer,
-                ref_path=ref_file,
-                cold_tokens=int(launch_cfg.get("kv_verify_cold_tokens", 18432)),
-                cached_prefix_tokens=int(launch_cfg.get("kv_verify_cached_prefix_tokens", 49152)),
-                suffix_tokens=int(launch_cfg.get("kv_verify_suffix_tokens", 1024)),
-                max_delta_nll=float(launch_cfg.get("kv_verify_max_delta_nll", 0.15)),
-            )
+        slicer: BlindPromptSlicer | None = None
+        if acc_ok:
+            tok = None
+            try:
+                from transformers import AutoTokenizer
 
-        regimes = list(launch_cfg.get("prefill_regimes") or DEFAULT_MAAS_PREFILL_REGIMES)
-        if a.quick_smoke:
-            regimes = [
-                {"bs": 2, "tokens": 1027, "cached_prefix_tokens": 0},
-                {"bs": 2, "tokens": 1031, "cached_prefix_tokens": 8192},
-            ]
-        elif is_fast_pool and "prefill_regimes" not in launch_cfg:
-            regimes = [
-                {"bs": 2, "tokens": 1291, "cached_prefix_tokens": 0},
-                {"bs": 4, "tokens": 3573, "cached_prefix_tokens": 0},
-                {"bs": 8, "tokens": 4877, "cached_prefix_tokens": 0},
-                {"bs": 2, "tokens": 3137, "cached_prefix_tokens": 8192},
-            ]
-        length_jitter = int(launch_cfg.get("prefill_length_jitter", a.length_jitter))
-        eval_plan = build_blind_eval_plan(regimes, length_jitter=length_jitter)
+                tok = AutoTokenizer.from_pretrained(launch_cfg["model_path"], trust_remote_code=True)
+            except Exception:
+                tok = None
+            slicer = BlindPromptSlicer(_load_corpus_docs(a.prompts_json), tokenizer=tok)
 
-        # 3. Execute 4-Regime Blind Prefill Matrix (R1-R4) under exclusive 25s timing lock:
-        #    max_tokens=2 when DSpark is enabled -> forces full Spec-KV precompute & verifies token #2,
-        #    scoring pure streaming TTFT (`ttft_max_ms`) with 2 warmups + 4 trimmed reps!
-        eff_reps = 1 if a.quick_smoke else int(launch_cfg.get("prefill_reps", 2 if is_fast_pool else 4))
-        eff_warmups = 1 if a.quick_smoke else int(launch_cfg.get("prefill_warmups", 2))
+            # 2b. Layer-2 Real-Workload Long-Context Cold (>16K) + 48K Cached-Prefix KV Fidelity Gate (Slow/default pool)
+            if not is_fast_pool and not a.quick_smoke and bool(launch_cfg.get("enable_long_ctx_kv_verify", True)):
+                ref_file = (
+                    (exp_dir / "artifacts" / "slow_long_ctx_kv_ref.json")
+                    if exp_dir is not None
+                    else (cand_art_dir / "slow_long_ctx_kv_ref.json")
+                )
+                long_ctx_kv_gate = verify_long_context_kv_fidelity(
+                    inf_url,
+                    slicer=slicer,
+                    ref_path=ref_file,
+                    cold_tokens=int(launch_cfg.get("kv_verify_cold_tokens", 18432)),
+                    cached_prefix_tokens=int(launch_cfg.get("kv_verify_cached_prefix_tokens", 49152)),
+                    suffix_tokens=int(launch_cfg.get("kv_verify_suffix_tokens", 1024)),
+                    max_delta_nll=float(launch_cfg.get("kv_verify_max_delta_nll", 0.15)),
+                )
+        else:
+            long_ctx_kv_gate["reason"] = "cascade_early_stop_acc_failed"
+
         bench_max_tok = int(launch_cfg.get("bench_max_tokens", 2 if has_spec_cfg else 1))
         max_cv_pct = float(launch_cfg.get("max_cv_pct", 5.0 if is_fast_pool else 4.5))
-        with _exclusive_timing_lock():
-            if rpc_url:
-                _post_worker_rpc(rpc_url, {"action": "timing_reset"})
-            matrix_res = evaluate_blind_prefill_matrix(
-                inf_url,
-                slicer=slicer,
-                eval_plan=eval_plan,
-                reps=eff_reps,
-                warmup_reps=eff_warmups,
-                bench_max_tokens=bench_max_tok,
-                jitter_enabled=(length_jitter > 0),
-            )
-            retried_for_cv = False
-            if (
-                matrix_res.get("ok")
-                and not a.quick_smoke
-                and eff_reps >= 2
-                and float(matrix_res.get("geomean_cv_pct") or 0.0) > max_cv_pct
-            ):
-                retried_for_cv = True
+        cascade_early_stop = not (acc_ok and bool(long_ctx_kv_gate.get("ok", False)))
+        eval_plan: list[dict[str, Any]] = []
+        length_jitter = int(launch_cfg.get("prefill_length_jitter", a.length_jitter))
+
+        if cascade_early_stop:
+            matrix_res: dict[str, Any] = {
+                "ok": False,
+                "skipped": True,
+                "reason": "cascade_early_stop_accuracy_failed",
+                "geomean_ms": None,
+                "regimes": {},
+                "max_cv_pct": max_cv_pct,
+                "cv_gate_ok": True,
+                "retried_for_cv": False,
+            }
+            cv_gate_ok = True
+            dspark_spec_gate: dict[str, Any] = {
+                "ok": True,
+                "skipped": True,
+                "reason": "cascade_early_stop_accuracy_failed",
+                "pool": eval_pool,
+            }
+        else:
+            assert slicer is not None
+            regimes = list(launch_cfg.get("prefill_regimes") or DEFAULT_MAAS_PREFILL_REGIMES)
+            if a.quick_smoke:
+                regimes = [
+                    {"bs": 2, "tokens": 1027, "cached_prefix_tokens": 0},
+                    {"bs": 2, "tokens": 1031, "cached_prefix_tokens": 8192},
+                ]
+            elif is_fast_pool and "prefill_regimes" not in launch_cfg:
+                regimes = [
+                    {"bs": 2, "tokens": 1291, "cached_prefix_tokens": 0},
+                    {"bs": 4, "tokens": 3573, "cached_prefix_tokens": 0},
+                    {"bs": 8, "tokens": 4877, "cached_prefix_tokens": 0},
+                    {"bs": 2, "tokens": 3137, "cached_prefix_tokens": 8192},
+                ]
+            eval_plan = build_blind_eval_plan(regimes, length_jitter=length_jitter)
+
+            # 3. Execute 4-Regime Blind Prefill Matrix (R1-R4) under exclusive 25s timing lock:
+            #    max_tokens=2 when DSpark is enabled -> forces full Spec-KV precompute & verifies token #2,
+            #    scoring pure streaming TTFT (`ttft_max_ms`) with 2 warmups + 4 trimmed reps!
+            eff_reps = 1 if a.quick_smoke else int(launch_cfg.get("prefill_reps", 2 if is_fast_pool else 4))
+            eff_warmups = 1 if a.quick_smoke else int(launch_cfg.get("prefill_warmups", 2))
+            with _exclusive_timing_lock():
                 if rpc_url:
                     _post_worker_rpc(rpc_url, {"action": "timing_reset"})
                 matrix_res = evaluate_blind_prefill_matrix(
@@ -1235,45 +1244,64 @@ def main() -> int:
                     bench_max_tokens=bench_max_tok,
                     jitter_enabled=(length_jitter > 0),
                 )
-        cv_gate_ok = bool(
-            a.quick_smoke or eff_reps < 2 or float(matrix_res.get("geomean_cv_pct") or 0.0) <= max_cv_pct
-        )
-        matrix_res["max_cv_pct"] = max_cv_pct
-        matrix_res["cv_gate_ok"] = cv_gate_ok
-        matrix_res["retried_for_cv"] = retried_for_cv
-        gpu_timing_snap = _post_worker_rpc(rpc_url, {"action": "timing_snapshot"}) if rpc_url else {}
-        if gpu_timing_snap.get("ok"):
-            matrix_res["gpu_timing_snapshot"] = gpu_timing_snap.get("replay_timing") or gpu_timing_snap.get("timing") or {}
+                retried_for_cv = False
+                if (
+                    matrix_res.get("ok")
+                    and not a.quick_smoke
+                    and eff_reps >= 2
+                    and float(matrix_res.get("geomean_cv_pct") or 0.0) > max_cv_pct
+                ):
+                    retried_for_cv = True
+                    if rpc_url:
+                        _post_worker_rpc(rpc_url, {"action": "timing_reset"})
+                    matrix_res = evaluate_blind_prefill_matrix(
+                        inf_url,
+                        slicer=slicer,
+                        eval_plan=eval_plan,
+                        reps=eff_reps,
+                        warmup_reps=eff_warmups,
+                        bench_max_tokens=bench_max_tok,
+                        jitter_enabled=(length_jitter > 0),
+                    )
+            cv_gate_ok = bool(
+                a.quick_smoke or eff_reps < 2 or float(matrix_res.get("geomean_cv_pct") or 0.0) <= max_cv_pct
+            )
+            matrix_res["max_cv_pct"] = max_cv_pct
+            matrix_res["cv_gate_ok"] = cv_gate_ok
+            matrix_res["retried_for_cv"] = retried_for_cv
+            gpu_timing_snap = _post_worker_rpc(rpc_url, {"action": "timing_snapshot"}) if rpc_url else {}
+            if gpu_timing_snap.get("ok"):
+                matrix_res["gpu_timing_snapshot"] = gpu_timing_snap.get("replay_timing") or gpu_timing_snap.get("timing") or {}
 
-        # 3b. Zero-overhead Piggybacked Spec-KV Integrity Gate (0.00s extra requests!)
-        dspark_spec_gate: dict[str, Any] = {"ok": True, "skipped": True, "pool": eval_pool}
-        if has_spec_cfg and not a.quick_smoke and bool(launch_cfg.get("enable_dspark_spec_verify", True)):
-            engine_root: Path | None = None
-            local_py = os.environ.get("OIX_LOCAL_SGLANG_PYTHON", "").strip()
-            if local_py and Path(local_py).is_dir():
-                engine_root = Path(local_py)
-            elif exp_dir is not None:
-                cand_runner = exp_dir / "worktrees" / (
-                    f"_gpu_eval_runner_{eval_pool}" if eval_pool not in ("", "default") else "_gpu_eval_runner"
+            # 3b. Zero-overhead Piggybacked Spec-KV Integrity Gate (0.00s extra requests!)
+            dspark_spec_gate = {"ok": True, "skipped": True, "pool": eval_pool}
+            if has_spec_cfg and not a.quick_smoke and bool(launch_cfg.get("enable_dspark_spec_verify", True)):
+                engine_root: Path | None = None
+                local_py = os.environ.get("OIX_LOCAL_SGLANG_PYTHON", "").strip()
+                if local_py and Path(local_py).is_dir():
+                    engine_root = Path(local_py)
+                elif exp_dir is not None:
+                    cand_runner = exp_dir / "worktrees" / (
+                        f"_gpu_eval_runner_{eval_pool}" if eval_pool not in ("", "default") else "_gpu_eval_runner"
+                    )
+                    if cand_runner.is_dir():
+                        engine_root = cand_runner
+                spec_counters_after = _scrape_spec_decode_counters(inf_url)
+                dspark_ref_file = (
+                    (exp_dir / "artifacts" / "dspark_spec_ref.json")
+                    if exp_dir is not None
+                    else (cand_art_dir / "dspark_spec_ref.json")
                 )
-                if cand_runner.is_dir():
-                    engine_root = cand_runner
-            spec_counters_after = _scrape_spec_decode_counters(inf_url)
-            dspark_ref_file = (
-                (exp_dir / "artifacts" / "dspark_spec_ref.json")
-                if exp_dir is not None
-                else (cand_art_dir / "dspark_spec_ref.json")
-            )
-            dspark_spec_gate = evaluate_spec_kv_counters(
-                spec_counters_before,
-                spec_counters_after,
-                ref_path=dspark_ref_file,
-                allow_anchor=(not hot_patch_active) and _spec_decode_untouched_vs_base(engine_root, exp_dir),
-                min_abs_acc_len=float(launch_cfg.get("dspark_min_abs_acc_len", 2.30)),
-                max_acc_len_drop=float(launch_cfg.get("dspark_max_acc_len_drop", 0.22)),
-                max_rel_drop=float(launch_cfg.get("dspark_max_rel_drop", 0.07)),
-                max_pos0_drop=float(launch_cfg.get("dspark_max_pos0_drop", 0.09)),
-            )
+                dspark_spec_gate = evaluate_spec_kv_counters(
+                    spec_counters_before,
+                    spec_counters_after,
+                    ref_path=dspark_ref_file,
+                    allow_anchor=(not hot_patch_active) and _spec_decode_untouched_vs_base(engine_root, exp_dir),
+                    min_abs_acc_len=float(launch_cfg.get("dspark_min_abs_acc_len", 2.30)),
+                    max_acc_len_drop=float(launch_cfg.get("dspark_max_acc_len_drop", 0.22)),
+                    max_rel_drop=float(launch_cfg.get("dspark_max_rel_drop", 0.07)),
+                    max_pos0_drop=float(launch_cfg.get("dspark_max_pos0_drop", 0.09)),
+                )
 
         # 3c. If in-process `hot_patch` succeeded, roll back cleanly and run 1 same-process paired baseline pass!
         if hot_patch_active and rpc_url:
@@ -1319,11 +1347,15 @@ def main() -> int:
         # 4. Collect Engine-Tier graph audit + inductor_radar telemetry (skip single-rank profile_step on EP/DP>1)
         is_multi_rank = int(launch_cfg.get("data_parallel_size", 1)) > 1 or int(launch_cfg.get("tensor_parallel_size", 1)) > 1
         enable_prof_step = bool(launch_cfg.get("enable_rpc_profile_step", False)) and not is_multi_rank
-        engine_metrics = _collect_engine_telemetry(
-            rpc_url,
-            cand_art_dir / "traces",
-            profile_bs=int(launch_cfg.get("profile_bs", 4)),
-            enable_profile_step=enable_prof_step,
+        engine_metrics = (
+            {"skipped": True, "reason": "cascade_early_stop_accuracy_failed"}
+            if cascade_early_stop
+            else _collect_engine_telemetry(
+                rpc_url,
+                cand_art_dir / "traces",
+                profile_bs=int(launch_cfg.get("profile_bs", 4)),
+                enable_profile_step=enable_prof_step,
+            )
         )
 
         primary_metric_ms = matrix_res.get("geomean_ms")
@@ -1395,7 +1427,7 @@ def main() -> int:
             fail_reasons.append(str(long_ctx_kv_gate.get("reason") or "long_ctx_kv_fidelity_failed"))
         if not dspark_spec_gate.get("ok", False):
             fail_reasons.append(str(dspark_spec_gate.get("reason") or "dspark_spec_fidelity_failed"))
-        if not matrix_res.get("ok", False):
+        if not matrix_res.get("ok", False) and not matrix_res.get("skipped", False):
             fail_reasons.append("blind_prefill_matrix_failed")
         if not cv_gate_ok:
             fail_reasons.append(f"noisy_measurement_cv={matrix_res.get('geomean_cv_pct')}% > {max_cv_pct}%")
