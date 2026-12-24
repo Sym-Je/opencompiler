@@ -72,7 +72,9 @@ def build_oix_lane_prompt(
 1. **Objective**: Minimize `receipt.primary_metric_ms` strictly while passing ALL built-in accuracy, fidelity, and noise gates in the evaluator (`receipt.ok == true`). Never bypass or weaken any check.
 2. **Free Exploration & Ensemble**: Inspect the engine source directly, profile to locate the largest real bottleneck, and compete freely or **combine (ensemble)** verified orthogonal wins posted by sibling workers on `board.jsonl`.
 3. **Default Fast Lane — ~20s In-Process `hot_patch` (Hot Pool)**:
-   - Keep `{lane_dir}` clean and synced to `{champion_ref}` (`git -C {lane_dir} reset --hard {champion_ref} 2>/dev/null || true`) so your `hot_patch` hits the warm resident Hot Pool with **0 reboot (~20–30s)**.
+   - Keep `{lane_dir}` aligned to `{champion_ref}` so your `hot_patch` hits the warm resident Hot Pool with **0 reboot (~20–30s)** — **lossless sync rule**:
+     - If `{lane_dir}` has NO unmerged valid source edits (e.g. working only in `artifacts/bundles/`, or discarding an already-proven broken/regressing commit): verify `git -C {lane_dir} status -s` & `git -C {lane_dir} log --oneline {champion_ref}..HEAD`, then sync via `git -C {lane_dir} reset --hard {champion_ref} 2>/dev/null || true` and adapt/reuse your bundles on top.
+     - If `{lane_dir}` has **unmerged valid source edits or local commits**: **NEVER run `git reset --hard` to wipe them**! Preserve them via `git -C {lane_dir} rebase {champion_ref}` (or inspect `git diff` / `cherry-pick` onto `{champion_ref}`; any previously submitted commit is also permanently recoverable from `refs/oix/{exp_name}/cand-<cand_id>`).
    - Put a tiny bundle in `{exp_dir}/artifacts/bundles/{lane_name}-<id>/` (`manifest.json` with `{{"entrypoint": "forward.py", "recapture_graphs": false}}` — set `true` only when patching ops inside captured CUDA graphs — plus `forward.py` defining `def build(ctx):` with `ctx.replace_at_commit` / `ctx.replace_dict_item` / `ctx.replace_custom_op` / `ctx.compile_cuda`).
    - Submit:
      ```bash
@@ -83,8 +85,8 @@ def build_oix_lane_prompt(
      ```
    - Judge real wins by `receipt.ok == true` AND `metrics.hot_patch.paired_same_process_speedup >= 1.015`.
 4. **Low-Frequency Clean Promotion — Git Commit (Promote Pool)**:
-   - Check `{exp_dir}/eval_queue/pool_status.json` before submitting: if the Promote Pool is busy or already has pending commits, keep iterating with ~20s `hot_patch` on the Hot Pool and wait for the new Champion to land before merging; if the Promote Pool is idle and you have a clear large win or 2+ orthogonal verified `hot_patch` wins from `board.jsonl`, bundle them into one clean Mode B commit (aligned to the latest `champion_sha`) to advance `{champion_ref}`.
-   - Only submit a cold-restart git commit (WITHOUT `--patch-bundle-dir`) for such promotions or when editing non-hot-patchable startup/scheduler/graph-init code. Revert broken commits before continuing.
+   - Check `{exp_dir}/eval_queue/pool_status.json` before submitting: if the Promote Pool is busy or already has pending commits, keep iterating with ~20s `hot_patch` on the Hot Pool and wait for the new Champion to land before merging; if the Promote Pool is idle and you have a clear large win or 2+ orthogonal verified `hot_patch` wins from `board.jsonl`, bundle them into one clean Mode B commit (aligned to the latest `champion_sha` via lossless `git rebase` / `cherry-pick` if you hold unmerged valid edits) to advance `{champion_ref}`.
+   - Only submit a cold-restart git commit (WITHOUT `--patch-bundle-dir`) for such promotions or when editing non-hot-patchable startup/scheduler/graph-init code. Discard proven broken commits before continuing, but never `reset --hard` over unmerged valid improvements.
 5. **High-Frequency Sharing**: After every evaluated candidate, append a concise finding (hypothesis, exact metric + paired speedup, modified files/bundle path, pass/fail reason, next bottleneck) to `{exp_dir}/ledger/board.jsonl`.
 {inv_lines}"""
 
@@ -269,17 +271,20 @@ def run_oix_campaign(
                     rem_min = max(1, int((deadline - time.time()) // 60))
                     turn_prompt = (
                         base_prompt
-                        + f"\n\nSession refresh (~{rem_min} min remaining): inspect `ledger/board.jsonl` "
-                        f"and `ledger/lineage.jsonl`, sync onto `{champion_ref}` if newer, and attack the "
-                        "next highest-impact bottleneck."
+                        + f"\n\nSession refresh (~{rem_min} min remaining): inspect `ledger/board.jsonl`, "
+                        f"`ledger/lineage.jsonl`, and `eval_queue/pool_status.json`, losslessly sync onto "
+                        f"`{champion_ref}` if newer (`reset --hard` ONLY when clean/no unmerged valid edits; "
+                        f"otherwise `git rebase`/`cherry-pick` or recover via `refs/oix/{exp_name}/cand-<id>`), "
+                        "and attack the next highest-impact bottleneck."
                     )
                 else:
                     turn_prompt = (
-                        f"Continue optimizing: inspect your latest `eval_queue/done/` receipt plus `ledger/board.jsonl` "
-                        f"and `ledger/lineage.jsonl`, sync onto `{champion_ref}` if newer, and attack or ensemble "
-                        "the next highest-impact bottleneck. Default to ~20s `--patch-bundle-dir` `hot_patch` (Hot Pool); "
-                        f"submit a clean git commit (Promote Pool) only to land verified big wins into `{champion_ref}` "
-                        "or edit non-hot-patchable startup/scheduler code."
+                        "Continue optimizing: inspect your latest `eval_queue/done/` receipt, `eval_queue/pool_status.json`, "
+                        f"`ledger/board.jsonl`, and `ledger/lineage.jsonl`; losslessly sync onto `{champion_ref}` if newer "
+                        "(only `reset --hard` when no unmerged valid local source edits exist; otherwise `git rebase`/`cherry-pick` "
+                        f"or recover from `refs/oix/{exp_name}/cand-<id>`), and attack or ensemble the next highest-impact bottleneck. "
+                        "Default to ~20s `--patch-bundle-dir` `hot_patch` (Hot Pool); submit a clean git commit (Promote Pool) "
+                        f"only to land verified big wins into `{champion_ref}` or edit non-hot-patchable startup/scheduler code."
                     )
                 try:
                     res = session.run_round(turn_prompt, timeout_s=remaining)
