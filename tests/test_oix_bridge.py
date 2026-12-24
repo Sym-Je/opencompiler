@@ -144,6 +144,8 @@ class TestOixBridge(unittest.TestCase):
             self.assertIn("CUDA_VISIBLE_DEVICES=2", prompt)
             self.assertIn("oix-submit", prompt)
             self.assertIn("eval_queue/done", prompt)
+            self.assertIn("eval_queue/pool_status.json", prompt)
+            self.assertNotIn("baseline_radar.json", prompt)
             self.assertIn("refs/oix/generic-exp/champion", prompt)
             self.assertIn("--enable-ep-weight-filter", prompt)
             # Framework prompt itself must be 100% model-agnostic (zero hardcoded DeepSeek/Engram/DSpark!)

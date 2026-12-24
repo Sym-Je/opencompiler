@@ -65,7 +65,7 @@ def build_oix_lane_prompt(
   - Current Champion git ref: `{champion_ref}`
   - Shared peer board (read tail 25 first; append 3-line findings): `{exp_dir}/ledger/board.jsonl`
   - Lineage ledger & receipts: `{exp_dir}/ledger/lineage.jsonl`, `{exp_dir}/eval_queue/done/<cand_id>.json`
-  - Baseline radar: `{exp_dir}/artifacts/baseline_radar.json`
+  - Live read-only pool status (check busy/idle before submitting): `{exp_dir}/eval_queue/pool_status.json`
 {pb_line}- Local host: {bench_note}
 
 ## Core Optimization Rules (Minimal, General, High-Throughput)
@@ -83,8 +83,8 @@ def build_oix_lane_prompt(
      ```
    - Judge real wins by `receipt.ok == true` AND `metrics.hot_patch.paired_same_process_speedup >= 1.015`.
 4. **Low-Frequency Clean Promotion — Git Commit (Promote Pool)**:
-   - Only submit a cold-restart git commit (WITHOUT `--patch-bundle-dir`) when landing a verified large win (or bundling 2+ orthogonal verified `hot_patch` wins from `board.jsonl` into one clean Grand Champion commit) or when editing non-hot-patchable startup/scheduler/graph-init code.
-   - Commit cleanly in `{lane_dir}` and run `oix-submit --exp-dir {exp_dir} --lane {lane_name} --cand-id {lane_name}-<id> --hypothesis "..."` to advance `{champion_ref}`. Revert broken commits before continuing.
+   - Check `{exp_dir}/eval_queue/pool_status.json` before submitting: if the Promote Pool is busy or already has pending commits, keep iterating with ~20s `hot_patch` on the Hot Pool and wait for the new Champion to land before merging; if the Promote Pool is idle and you have a clear large win or 2+ orthogonal verified `hot_patch` wins from `board.jsonl`, bundle them into one clean Mode B commit (aligned to the latest `champion_sha`) to advance `{champion_ref}`.
+   - Only submit a cold-restart git commit (WITHOUT `--patch-bundle-dir`) for such promotions or when editing non-hot-patchable startup/scheduler/graph-init code. Revert broken commits before continuing.
 5. **High-Frequency Sharing**: After every evaluated candidate, append a concise finding (hypothesis, exact metric + paired speedup, modified files/bundle path, pass/fail reason, next bottleneck) to `{exp_dir}/ledger/board.jsonl`.
 {inv_lines}"""
 
