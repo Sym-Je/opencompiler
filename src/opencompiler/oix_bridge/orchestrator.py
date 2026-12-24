@@ -70,7 +70,7 @@ def build_oix_lane_prompt(
 
 ## Core Optimization Rules (Minimal, General, High-Throughput)
 1. **Objective**: Minimize `receipt.primary_metric_ms` strictly while passing ALL built-in accuracy, fidelity, and noise gates in the evaluator (`receipt.ok == true`). Never bypass or weaken any check.
-2. **Free Exploration & Ensemble**: Inspect the engine source directly, profile to locate the largest real bottleneck, and compete freely or **combine (ensemble)** verified orthogonal wins posted by sibling workers on `board.jsonl`.
+2. **Free Exploration & Peer Learning**: Inspect the engine source directly, profile to locate the largest real bottleneck, use `board.jsonl` to learn from sibling measurements and avoid dead ends, and build on top of promoted `{champion_ref}` rather than manually bundling other lanes' unpromoted patches.
 3. **Default Fast Lane — ~20s In-Process `hot_patch` (Hot Pool)**:
    - Keep `{lane_dir}` aligned to `{champion_ref}` so your `hot_patch` hits the warm resident Hot Pool with **0 reboot (~20–30s)** — **lossless sync rule**:
      - If `{lane_dir}` has NO unmerged valid source edits (e.g. working only in `artifacts/bundles/`, or discarding an already-proven broken/regressing commit): verify `git -C {lane_dir} status -s` & `git -C {lane_dir} log --oneline {champion_ref}..HEAD`, then sync via `git -C {lane_dir} reset --hard {champion_ref} 2>/dev/null || true` and adapt/reuse your bundles on top.
@@ -84,9 +84,9 @@ def build_oix_lane_prompt(
        --hypothesis "<concise physical hypothesis>"
      ```
    - Judge real wins by `receipt.ok == true` AND `metrics.hot_patch.paired_same_process_speedup >= 1.015`.
-4. **Low-Frequency Clean Promotion — Git Commit (Promote Pool)**:
-   - Check `{exp_dir}/eval_queue/pool_status.json` before submitting: if the Promote Pool is busy or already has pending commits, keep iterating with ~20s `hot_patch` on the Hot Pool and wait for the new Champion to land before merging; if the Promote Pool is idle and you have a clear large win or 2+ orthogonal verified `hot_patch` wins from `board.jsonl`, bundle them into one clean Mode B commit (aligned to the latest `champion_sha` via lossless `git rebase` / `cherry-pick` if you hold unmerged valid edits) to advance `{champion_ref}`.
-   - Only submit a cold-restart git commit (WITHOUT `--patch-bundle-dir`) for such promotions or when editing non-hot-patchable startup/scheduler/graph-init code. Discard proven broken commits before continuing, but never `reset --hard` over unmerged valid improvements.
+4. **Atomic Single-Win Promotion — Git Commit (Promote Pool)**:
+   - Check `{exp_dir}/eval_queue/pool_status.json` before submitting: if the Promote Pool is busy or already has pending commits, keep iterating with ~20s `hot_patch` on the Hot Pool and wait for the new Champion to land before syncing; if the Promote Pool is idle and you have verified a clear standalone win, land **only your own verified optimization** as **one clean, atomic Mode B commit** (aligned to the latest `champion_sha` via lossless `git rebase` / `cherry-pick` if you hold unmerged valid edits) to advance `{champion_ref}`. **Never bundle multiple unpromoted changes across sibling lanes into one Mode B commit** — keep every promotion single-cause and cleanly attributable, and let other lanes stack on top once `{champion_ref}` advances.
+   - Only submit a cold-restart git commit (WITHOUT `--patch-bundle-dir`) for such atomic promotions or when editing non-hot-patchable startup/scheduler/graph-init code. Discard proven broken commits before continuing, but never `reset --hard` over unmerged valid improvements.
 5. **High-Frequency Sharing**: After every evaluated candidate, append a concise finding (hypothesis, exact metric + paired speedup, modified files/bundle path, pass/fail reason, next bottleneck) to `{exp_dir}/ledger/board.jsonl`.
 {inv_lines}"""
 
